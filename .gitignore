@@ -1,0 +1,13 @@
+# Python / build output
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+*.spec
+
+# Generated from your own Noita install (game art) - see make_icon.py
+app_icon.ico
+
+# Posters and other exports
+*.png
