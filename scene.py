@@ -13,12 +13,13 @@ import io
 import os
 import re
 import xml.etree.ElementTree as ET
+from collections import Counter
 from datetime import date
 
 from PIL import Image, ImageDraw, ImageEnhance
 
 import render as R
-from pillar_data import END_CAPS, PILLARS
+from pillar_data import END_CAPS, PILLARS, SPRITE_IDS
 
 SPAWN_COLOR = (0xC2, 0xD0, 0xB4)
 PIECE = 48
@@ -29,9 +30,8 @@ class SceneAssets:
     """Extra game data needed for the scene, loaded lazily from data.wak."""
 
     def __init__(self, assets):
-        from noita_assets import Wak
         self.a = assets
-        self.wak = Wak(os.path.join(assets.install, "data", "data.wak"))
+        self.wak = assets.wak
         w = self.wak
         base = "data/biome_impl/spliced/"
         self.tree_mat = w.image(base + "tree.png")
@@ -46,35 +46,57 @@ class SceneAssets:
         self.layers = {k: w.image(f"data/enemies_gfx/{k}.png")
                        for k in ("player_hat2", "player_amulet", "player_amulet_gem")}
         self.arm = w.image("data/enemies_gfx/player_arm.png")
+        try:
+            self.fade = ImageEnhance.Brightness(
+                w.image("data/biome_impl/pillars/pillar_part_fade.png")
+            ).enhance(1.35)
+        except KeyError:
+            self.fade = None
+        self.art_part = ImageEnhance.Brightness(assets.part).enhance(1.25)
+        self.lit_pieces = {pid: ImageEnhance.Brightness(spr).enhance(1.35) for pid, spr in assets.pieces.items()}
+        self.lit_ends = [ImageEnhance.Brightness(e).enhance(1.35) for e in assets.ends]
         self.spawn = self._find_spawn()
+        self._palettes = {}
+        sx, sy = self.spawn
+        inc = 110
+        count = len(PILLARS)
+        self.pillar_xs = [int(sx - count * inc * 0.5 + i * inc) for i in range(count)]
+        self.standing_spot = _standing_spot(self.tree_mat, self.pillar_xs, sy)
 
     def _find_spawn(self):
         m = self.tree_mat.convert("RGB")
-        px = m.load()
-        for y in range(m.height):
-            for x in range(m.width):
-                if px[x, y] == SPAWN_COLOR:
-                    return x, y
+        raw = m.tobytes()
+        needle = bytes(SPAWN_COLOR)
+        pos = raw.find(needle)
+        while pos != -1:
+            if pos % 3 == 0:
+                idx = pos // 3
+                return idx % m.width, idx // m.width
+            pos = raw.find(needle, pos + 1)
         return 512, 117
 
     def palette(self, time_name):
         """Sky colours from the game's parallax colour table."""
+        if time_name in self._palettes:
+            return self._palettes[time_name]
         col = TIMES.get(time_name, 0) * 128
         c = self.colors
 
         def row(y):
             # most common colour in that bar segment, ignoring the label/tick pixels
-            from collections import Counter
             seg = c.crop((col + 2, y - 2, col + 126, y + 3))
             cnt = Counter(p for p in seg.getdata() if p not in ((255, 255, 255), (0, 0, 0)))
             return cnt.most_common(1)[0][0] if cnt else c.getpixel((col + 5, y))
-        return {
+
+        pal = {
             "sky_top": row(4),
             # row 20 is a 1px gradient across the whole day cycle; sample a representative point
             "sky_bottom": c.getpixel((col + {0: 5, 1: 3, 2: 44, 3: 3}[TIMES.get(time_name, 0)], 20)),
             "cloud1": row(42), "cloud2": row(62),
             "mount_hi": row(82), "mount_back": row(102), "mount2": row(122),
         }
+        self._palettes[time_name] = pal
+        return pal
 
     def wand_sprite(self, path, off_x, off_y):
         """Return (image, grip_x, grip_y) for a wand sprite path from player.xml."""
@@ -130,15 +152,13 @@ def _tint(mask_img, color, alpha_scale=1.0):
 
 
 def _mountains1(img, color_hi, color_back):
-    """parallax_mountains_01 uses two key colours: back and highlight."""
-    px = img.load()
-    out = Image.new("RGBA", img.size)
-    po = out.load()
-    for y in range(img.height):
-        for x in range(img.width):
-            r, g, b, a = px[x, y]
-            if a:
-                po[x, y] = (color_hi if r > 110 else color_back) + (a,)
+    """parallax_mountains_01 uses two key colours: back and highlight (C-level ops)."""
+    r, _g, _b, a = img.split()
+    hi_mask = r.point(lambda v: 255 if v > 110 else 0)
+    hi_img = Image.new("RGB", img.size, color_hi)
+    back_img = Image.new("RGB", img.size, color_back)
+    out = Image.composite(hi_img, back_img, hi_mask).convert("RGBA")
+    out.putalpha(a)
     return out
 
 
@@ -186,10 +206,9 @@ def _player_sprite(sa, flags, wand):
     return out, anchor
 
 
-def _surface_y(mat, x, y_from, y_to):
+def _surface_y(px, height, x, y_from, y_to):
     """First solid (non-air) pixel in the tree material map, scanning down."""
-    px = mat.load()
-    for y in range(max(0, y_from), min(mat.height, y_to)):
+    for y in range(max(0, y_from), min(height, y_to)):
         r, g, b, a = px[x, y]
         if a and (r, g, b) != (0, 0, 0):
             return y
@@ -199,22 +218,34 @@ def _surface_y(mat, x, y_from, y_to):
 def _standing_spot(mat, xs, sy):
     """Flattest bit of ground in the gaps between pillars, preferring the middle."""
     centre = (xs[2] + PIECE + xs[3]) / 2
+    px = mat.load()
+    mh = mat.height
+    mw = mat.width
+    y_from, y_to = sy - 120, sy + 120
+    surf = {}
+
+    def col_y(xx):
+        xx = max(0, min(mw - 1, xx))
+        v = surf.get(xx)
+        if v is None:
+            v = surf[xx] = _surface_y(px, mh, xx, y_from, y_to)
+        return v
+
     best = None
     for k in range(len(xs) - 1):
         for x in range(xs[k] + PIECE + 8, xs[k + 1] - 8):
-            hs = [_surface_y(mat, xx, sy - 120, sy + 120) for xx in range(x - 4, x + 5)]
+            hs = [col_y(xx) for xx in range(x - 4, x + 5)]
             score = (max(hs) - min(hs)) * 4 + abs(x - centre) * 0.15
             if best is None or score < best[0]:
                 best = (score, x, min(hs))
-    return best[1], best[2]
+    return (best[1], best[2]) if best is not None else (int(centre), sy)
 
 
 def render_scene(assets, sa, flags, save_dir=None, time_name="Sunset",
-                 ghosts=False, stat_rows=None, stats=None, scale=4):
+                 ghosts=False, stat_rows=None, stats=None, scale=4, art=None, theme=None):
+    th = theme if theme is not None else R.make_theme(assets, "cave")
     sx, sy = sa.spawn
-    inc = 110
-    count = len(PILLARS)
-    xs = [int(sx - count * inc * 0.5 + i * inc) for i in range(count)]
+    xs = sa.pillar_xs
     stacks = []
     for (_n, _c, pieces) in PILLARS:
         if ghosts:
@@ -251,32 +282,22 @@ def render_scene(assets, sa, flags, save_dir=None, time_name="Sunset",
     img.paste(vis, (0, -top_y), mask)
 
     # --- pillars, exactly as spawn_pillars() lays them out
-    art_part = ImageEnhance.Brightness(sa.a.part).enhance(1.25)
-    def lit(spr):
-        return ImageEnhance.Brightness(spr).enhance(1.35)
-    ghost = R.PieceArt(assets).ghost if ghosts else {}
-    fade = None
-    try:
-        fade = sa.wak.image("data/biome_impl/pillars/pillar_part_fade.png")
-    except KeyError:
-        pass
-    from pillar_data import SPRITE_IDS
+    ghost = (art.ghost if art is not None else R.PieceArt(assets).ghost) if ghosts else {}
     for i, x in enumerate(xs):
         X = x - left
         y = sy - top_y
-        img.alpha_composite(art_part, (X, y))                 # under ground level
-        if fade is not None:
-            img.alpha_composite(lit(fade), (X, y + PIECE))
+        img.alpha_composite(sa.art_part, (X, y))              # under ground level
+        if sa.fade is not None:
+            img.alpha_composite(sa.fade, (X, y + PIECE))
         py = y
         for _ in range(3):                                    # plain base
             py -= PIECE
-            img.alpha_composite(art_part, (X, py))
+            img.alpha_composite(sa.art_part, (X, py))
         for flag, on in stacks[i]:
             py -= PIECE
-            spr = sa.a.pieces[SPRITE_IDS[flag]]
-            img.alpha_composite(lit(spr) if on else ghost[flag], (X, py))
+            img.alpha_composite(sa.lit_pieces[SPRITE_IDS[flag]] if on else ghost[flag], (X, py))
         py -= PIECE
-        img.alpha_composite(lit(sa.a.ends[END_CAPS[i] - 1]), (X, py))
+        img.alpha_composite(sa.lit_ends[END_CAPS[i] - 1], (X, py))
 
     # --- the player, standing in the middle gap
     wand = None
@@ -285,7 +306,7 @@ def render_scene(assets, sa, flags, save_dir=None, time_name="Sunset",
         if hw:
             wand = sa.wand_sprite(*hw)
     spr, (ax, ay) = _player_sprite(sa, flags, wand)
-    gap_x, ground = _standing_spot(sa.tree_mat, xs, sy)
+    gap_x, ground = sa.standing_spot
     img.alpha_composite(spr, (gap_x - left - ax, ground - top_y - ay))
 
     light = {"Day": 1.0, "Sunset": 0.9, "Night": 0.55, "Dawn": 0.88}.get(time_name, 1.0)
@@ -293,11 +314,12 @@ def render_scene(assets, sa, flags, save_dir=None, time_name="Sunset",
 
     # --- optional stats plaque on the right
     if stat_rows:
-        img = _attach_plaque(assets, img, flags, stat_rows, stats, pal, portrait=spr)
-    return img.resize((img.width * scale, img.height * scale), Image.NEAREST)
+        img = _attach_plaque(assets, img, flags, stat_rows, stats, pal, portrait=spr, theme=th)
+    return img if scale == 1 else img.resize((img.width * scale, img.height * scale), Image.NEAREST)
 
 
-def _attach_plaque(assets, scene, flags, stat_rows, stats, pal, portrait=None):
+def _attach_plaque(assets, scene, flags, stat_rows, stats, pal, portrait=None, theme=None):
+    th = theme if theme is not None else R.make_theme(assets, "cave")
     pw = 250
     H = scene.height
     out = Image.new("RGBA", (scene.width + pw, H))
@@ -309,36 +331,37 @@ def _attach_plaque(assets, scene, flags, stat_rows, stats, pal, portrait=None):
     f, fb = assets.font, assets.font_big
     unlocked = sum(1 for _n, _c, ps in PILLARS for p in ps if p[0] in flags)
     px, py, ph = scene.width + 12, 24, H - 48
-    out.alpha_composite(R.panel(assets, pw - 24, ph), (px, py))
+    out.alpha_composite(R.panel(assets, pw - 24, ph, theme=th), (px, py))
     cx = px + (pw - 24) // 2
     y = py + 12
-    R.draw_text_center(fb, out, cx, y, "Pillars of", R.GOLD)
-    R.draw_text_center(fb, out, cx, y + 16, "Achievement", R.GOLD)
+    R.draw_text_center(fb, out, cx, y, "Pillars of", th.gold)
+    R.draw_text_center(fb, out, cx, y + 16, "Achievement", th.gold)
     y += 40
     if portrait is not None:
         bbox = portrait.getbbox()
-        p = portrait.crop(bbox)
-        k = max(1, min(4, 130 // max(1, p.width)))
-        big = p.resize((p.width * k, p.height * k), Image.NEAREST)
-        glow = _vertical_gradient(big.width + 24, big.height + 16, pal["sky_top"], pal["sky_bottom"])
-        glow.putalpha(90)
-        out.alpha_composite(glow, (cx - glow.width // 2, y))
-        out.alpha_composite(big, (cx - big.width // 2, y + 8))
-        y += glow.height + 8
+        if bbox:
+            p = portrait.crop(bbox)
+            k = max(1, min(4, 130 // max(1, p.width)))
+            big = p.resize((p.width * k, p.height * k), Image.NEAREST)
+            glow = _vertical_gradient(big.width + 24, big.height + 16, pal["sky_top"], pal["sky_bottom"])
+            glow.putalpha(90)
+            out.alpha_composite(glow, (cx - glow.width // 2, y))
+            out.alpha_composite(big, (cx - big.width // 2, y + 8))
+            y += glow.height + 8
     pct = round(100 * unlocked / R.TOTAL)
-    R.draw_text_center(fb, out, cx, y, f"{unlocked} / {R.TOTAL}  ({pct}%)", R.PALE)
+    R.draw_text_center(fb, out, cx, y, f"{unlocked} / {R.TOTAL}  ({pct}%)", th.pale)
     y += 22
     d = ImageDraw.Draw(out)
     bx, bw = px + 12, pw - 48
     d.rectangle((bx, y, bx + bw, y + 5), fill=(30, 28, 24, 255), outline=(148, 128, 100, 255))
-    d.rectangle((bx + 1, y + 1, bx + 1 + int((bw - 2) * unlocked / R.TOTAL), y + 4), fill=R.GOLD + (255,))
+    d.rectangle((bx + 1, y + 1, bx + 1 + int((bw - 2) * unlocked / R.TOTAL), y + 4), fill=th.gold + (255,))
     y += 16
     inner = pw - 48
     for name, color, ps in PILLARS:
         got = sum(1 for p in ps if p[0] in flags)
         f.draw(out, (bx, y), name, R.hex_rgb(color))
         v = f"{got}/{len(ps)}"
-        f.draw(out, (bx + inner - f.width(v), y), v, R.GREEN if got == len(ps) else R.PALE)
+        f.draw(out, (bx + inner - f.width(v), y), v, R.GREEN if got == len(ps) else th.pale)
         y += 11
     y += 6
     d.line((bx, y, bx + inner, y), fill=(148, 128, 100, 160))
@@ -346,9 +369,9 @@ def _attach_plaque(assets, scene, flags, stat_rows, stats, pal, portrait=None):
     for label, value in stat_rows:
         if label == "Pillar pieces" or y > py + ph - 40:
             continue
-        f.draw(out, (bx, y), label, R.DIM)
+        f.draw(out, (bx, y), label, th.dim)
         value = f.fit(value, inner - f.width(label) - 6)
-        f.draw(out, (bx + inner - f.width(value), y), value, R.PALE)
+        f.draw(out, (bx + inner - f.width(value), y), value, th.pale)
         y += 11
     for title, items in (("Deadliest foes", (stats or {}).get("nemeses")),
                          ("Most slain", (stats or {}).get("victims"))):
@@ -357,12 +380,12 @@ def _attach_plaque(assets, scene, flags, stat_rows, stats, pal, portrait=None):
         y += 6
         d.line((bx, y, bx + inner, y), fill=(148, 128, 100, 160))
         y += 8
-        f.draw(out, (bx, y), title, R.GOLD)
+        f.draw(out, (bx, y), title, th.gold)
         y += 12
         for k, (who, n) in enumerate(items, 1):
-            f.draw(out, (bx, y), f.fit(f"{k}. {who}", inner - 50), R.PALE)
+            f.draw(out, (bx, y), f.fit(f"{k}. {who}", inner - 50), th.pale)
             v = f"{n:,}"
-            f.draw(out, (bx + inner - f.width(v), y), v, R.DIM)
+            f.draw(out, (bx + inner - f.width(v), y), v, th.dim)
             y += 11
-    R.draw_text_center(f, out, cx, py + ph - 16, f"Recorded {date.today().strftime('%d %b %Y')}", R.DIM)
+    R.draw_text_center(f, out, cx, py + ph - 16, f"Recorded {date.today().strftime('%d %b %Y')}", th.dim)
     return out

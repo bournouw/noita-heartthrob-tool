@@ -3,19 +3,9 @@
 Reads <save>/stats/sessions/*_stats.xml and *_kills.xml (plain XML written by
 the game at the end of each run). The encrypted _stats.salakieli is not used.
 """
-import glob
-import os
-import re
-import xml.etree.ElementTree as ET
 from collections import Counter
-from datetime import datetime
 
-
-def _num(v, default=0.0):
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return default
+from save_cache import SaveSnapshot
 
 
 def fmt_duration(seconds):
@@ -27,11 +17,10 @@ def fmt_duration(seconds):
     return f"{m}m"
 
 
-def aggregate(save_dir, translate=None):
+def aggregate(save_dir, translate=None, snapshot=None):
     """Return a dict of lifetime stats, or None if no session data exists."""
-    sess_dir = os.path.join(save_dir, "stats", "sessions")
-    files = sorted(glob.glob(os.path.join(sess_dir, "*_stats.xml")))
-    if not files:
+    snap = snapshot if snapshot is not None else SaveSnapshot(save_dir)
+    if not snap.runs:
         return None
     translate = translate or (lambda k: k)
 
@@ -44,63 +33,40 @@ def aggregate(save_dir, translate=None):
     killers = Counter()
     first_date = last_date = None
 
-    for f in files:
-        try:
-            root = ET.parse(f).getroot()
-        except (ET.ParseError, OSError):
-            continue
-        s = root.find("stats")
-        if s is None:
-            continue
-        a = s.attrib
+    for r in snap.runs:
         runs += 1
-        stamp = os.path.basename(f).split("_")[0]
-        try:
-            d = datetime.strptime(stamp, "%Y%m%d-%H%M%S")
+        d = r["when"]
+        if d is not None:
             first_date = d if first_date is None or d < first_date else first_date
             last_date = d if last_date is None or d > last_date else last_date
-        except ValueError:
-            pass
-        k = int(_num(a.get("enemies_killed")))
-        # skip runs with the infinite-gold perk, whose gold counter is meaningless
-        g = 0 if a.get("gold_infinite", "0") not in ("0", "") else int(_num(a.get("gold_all")))
-        pt = _num(a.get("playtime"))
+        k = r["kills"]
+        g = r["gold"]
+        pt = r["playtime"]
         kills += k
         gold += g
         playtime += pt
-        projectiles += int(_num(a.get("projectiles_shot")))
-        kicks += int(_num(a.get("kicks")))
-        teleports += int(_num(a.get("teleports")))
-        wands_edited += int(_num(a.get("wands_edited")))
-        items += int(_num(a.get("items")))
-        dmg_taken += _num(a.get("damage_taken"))
-        healed += _num(a.get("healed"))
+        projectiles += r["projectiles"]
+        kicks += r["kicks"]
+        teleports += r["teleports"]
+        wands_edited += r["wands_edited"]
+        items += r["items"]
+        dmg_taken += r["damage_taken"]
+        healed += r["healed"]
         if pt > longest[0]:
-            longest = (pt, a.get("playtime_str", ""))
+            longest = (pt, r["playtime_str"])
         if k > most_kills[0]:
-            most_kills = (k, stamp)
+            most_kills = (k, r["stamp"])
         if g > richest[0]:
-            richest = (g, stamp)
-        if a.get("dead") == "1":
+            richest = (g, r["stamp"])
+        if r["dead"]:
             deaths += 1
-            by = a.get("killed_by", "").strip()
-            who, _, how = by.partition("|")
+            who, _, how = r["killed_by"].partition("|")
             who, how = who.strip(), how.strip()
             label = who or (how.capitalize() if how else "")
             if label:
                 killers[label] += 1
 
-    killed = Counter()
-    for f in glob.glob(os.path.join(sess_dir, "*_kills.xml")):
-        try:
-            km = ET.parse(f).getroot().find("kill_map")
-        except (ET.ParseError, OSError):
-            continue
-        if km is None:
-            continue
-        for e in km.findall("E"):
-            killed[e.get("key", "")] += int(_num(e.get("value")))
-
+    killed = snap.session_kills
     top_victim = None
     if killed:
         key, n = killed.most_common(1)[0]

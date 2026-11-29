@@ -6,9 +6,10 @@ Biome themes are built from each biome's own art in the player's Noita install
 import random
 import re
 
-from PIL import Image, ImageDraw, ImageEnhance, ImageStat
+from PIL import Image, ImageEnhance, ImageStat
 
 import render as R
+from progress_data import KILL_PROXIES
 
 # biome spawn-script name -> label used when the game has no translation for it
 THEME_BIOMES = [
@@ -70,8 +71,8 @@ def backdrop(assets, theme, w, h, seed=11):
     """(image, light colour) for a poster backdrop in the chosen theme."""
     if theme == "wizard":
         img, torches = R.draw_wizard_den(assets, w, h, seed=seed)
-        for tx, ty in torches:
-            img = R.add_light(img, R.radial_light(w, h, tx, ty, 70, R.GHOST_FLAME, 0.35))
+        if torches:
+            img = R.add_lights(img, [(tx, ty, 70, R.GHOST_FLAME, 0.35) for tx, ty in torches])
         return img, R.WIZARD_LIGHT
     if theme.startswith("biome:"):
         info = _biome_art(assets, theme[6:])
@@ -108,47 +109,38 @@ def _compact(n):
     return str(n)
 
 
-def _cell(cat, item, ok, ghost_cache):
-    bg = cat.bg(item)
-    icon = cat.icon(item)
+def _cell(cat, item, ok):
+    bg = cat.bg(item) if ok else cat.bg_dim(item)
+    icon = cat.icon(item) if ok else cat.ghost_icon(item)
     cell = Image.new("RGBA", (CELL, CELL))
     if bg is not None:
-        cell.alpha_composite(bg if ok else ImageEnhance.Brightness(bg).enhance(0.35), (0, 0))
+        cell.alpha_composite(bg, (0, 0))
     if icon is not None:
-        if not ok:
-            g = ghost_cache.get(item.icon)
-            if g is None:
-                g = ImageEnhance.Brightness(icon.convert("LA").convert("RGBA")).enhance(0.45)
-                g.putalpha(icon.getchannel("A").point(lambda v: v * 55 // 100))
-                ghost_cache[item.icon] = g
-            icon = g
         cell.alpha_composite(icon, ((CELL - icon.width) // 2, (CELL - icon.height) // 2))
     return cell
 
 
-def _grid(assets, cat, progress, items, per_row, badges):
+def _grid(assets, cat, progress, items, per_row, badges, gold_col):
     """One icon grid in game-list order; creatures can carry a kill-count badge."""
     f = assets.font
     rows = (len(items) + per_row - 1) // per_row
     w = per_row * (CELL + GAP) - GAP
     h = rows * (CELL + GAP) - GAP
     img = Image.new("RGBA", (w, h))
-    ghosts = {}
     for n, it in enumerate(items):
         x = (n % per_row) * (CELL + GAP)
         y = (n // per_row) * (CELL + GAP)
         ok = progress.unlocked(it)
-        img.alpha_composite(_cell(cat, it, ok, ghosts), (x, y))
+        img.alpha_composite(_cell(cat, it, ok), (x, y))
         if badges and it.kind == "enemy":
             k = progress.kills.get(it.key, 0)
             if not k:
-                from progress_data import KILL_PROXIES
                 k = progress.kills.get(KILL_PROXIES.get(it.key, ""), 0)
             if k:
                 t = _compact(k)
                 tw = f.width(t) + 2
                 badge = Image.new("RGBA", (tw, 9), (12, 8, 16, 215))
-                f.draw(badge, (1, -1), t, R.GOLD)
+                f.draw(badge, (1, -1), t, gold_col)
                 img.alpha_composite(badge, (x + CELL - tw, y))
     return img
 
@@ -156,8 +148,9 @@ def _grid(assets, cat, progress, items, per_row, badges):
 SECTIONS = [("perks", "Perks"), ("spells", "Spells"), ("enemies", "Creatures")]
 
 
-def render_panels(assets, cat, progress, show, badges, height, theme):
+def render_panels(assets, cat, progress, show, badges, height, theme, theme_obj=None):
     """A column of framed perk / spell / creature panels sized to the poster's height (game pixels)."""
+    th = theme_obj if theme_obj is not None else R.make_theme(assets, "cave")
     chosen = [(k, label) for k, label in SECTIONS if k in show]
     if not chosen:
         return None
@@ -174,23 +167,22 @@ def render_panels(assets, cat, progress, show, badges, height, theme):
         width += CELL + GAP
     per_row = need(width)[1]
     img, light = backdrop(assets, theme, width + 24, height, seed=23)
-    img = R.add_light(img, R.radial_light(img.width, height, img.width // 2, height // 2,
-                                          max(300, height // 2), light, 0.35))
+    img = R.add_lights(img, [(img.width // 2, height // 2, max(300, height // 2), light, 0.35)])
     f = assets.font
-    grids = {key: _grid(assets, cat, progress, lists[key], per_row, badges) for key, _l in chosen}
+    grids = {key: _grid(assets, cat, progress, lists[key], per_row, badges, th.gold) for key, _l in chosen}
     total = sum(title_h + g.height + 2 * pad for g in grids.values()) + gap * (len(chosen) - 1)
     y = max(24, (height - total) // 2)          # centre the stack in the column
     for key, label in chosen:
         items = lists[key]
         grid = grids[key]
         ph = title_h + grid.height + 2 * pad
-        frame = R.nine_slice(assets.frame, width, ph)
+        frame = R.nine_slice(th.frame, width, ph)
         frame.putalpha(frame.getchannel("A").point(lambda a: 175 if 0 < a < 250 else a))
         img.alpha_composite(frame, (12, y))
         got, tot = progress.counts(items)
-        f.draw(img, (12 + pad, y + 5), label, R.GOLD)
+        f.draw(img, (12 + pad, y + 5), label, th.gold)
         v = f"{got}/{tot}"
-        f.draw(img, (12 + width - pad - f.width(v), y + 5), v, R.GREEN if got == tot else R.PALE)
+        f.draw(img, (12 + width - pad - f.width(v), y + 5), v, R.GREEN if got == tot else th.pale)
         img.alpha_composite(grid, (12 + (width - grid.width) // 2, y + title_h + pad))
         y += ph + gap
     return img

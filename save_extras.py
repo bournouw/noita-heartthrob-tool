@@ -5,21 +5,34 @@ All read-only, from plain files in the save folder:
   stats/stats_<creature>.xml      lifetime per-creature tallies
   persistent/orbs_new/<id>        orbs ever picked up (id // 128 = world, id % 128 = orb)
   persistent/bones_new/*.xml      wands carried by ghosts of past characters
-  player.xml, world_state.xml     the run in progress
+  player.xml, world_state.xml     the run in progress (wands, perks, shifts, seed, etc.)
 """
 import glob
 import os
 import re
+import struct
 from collections import Counter, OrderedDict
-from datetime import datetime
 
-VICTORY_BIOME = "$biome_boss_victoryroom"   # The Work (End): only reached by winning
+from save_cache import SaveSnapshot, VICTORY_BIOME
+
 WORLD_W_CHUNKS = 70                          # biome_map.png is 70x48 chunks of 512 px
 MAP_OFFSET_Y = 14                            # biome_offset_y in _biomes_all.xml
 
+_ATTR_RE = re.compile(r'([\w.]+)="([^"]*)"')
+
+# Perk sets for the 5 transformations (perk_utilities.lua)
+_TRANSFORMATION_PERKS = [
+    ("Ghostly", "PLAYER_GHOSTNESS_LEVEL", ("ANGRY_GHOST", "HUNGRY_GHOST", "DEATH_GHOST"), 3),
+    ("Ratty", "PLAYER_RATTINESS_LEVEL", ("PLAGUE_RATS", "REVENGE_RATS", "VOMIT_RATS"), 3),
+    ("Funky", "PLAYER_FUNGAL_LEVEL", ("CORDYCEPS", "FUNGAL_DISEASE", "MOLD"), 3),
+    ("Lukky", "PLAYER_LUKKINESS_LEVEL", ("ATTACK_FOOT", "LEGGY_FEET", "LUKKI_MINION"), 3),
+]
+_HALO_PLUS = ("GENOME_MORE_LOVE", "PEACE_WITH_GODS", "EXTRA_LIFE", "SAVING_GRACE")
+_HALO_MINUS = ("EXPLODING_CORPSES", "GLOBAL_GORE", "GENOME_MORE_HATRED", "VAMPIRISM")
+
 
 def _attrs(tag_text):
-    return dict(re.findall(r'([\w.]+)="([^"]*)"', tag_text))
+    return dict(_ATTR_RE.findall(tag_text))
 
 
 def _num(v, default=0.0):
@@ -29,35 +42,10 @@ def _num(v, default=0.0):
         return default
 
 
-def runs(save_dir):
+def runs(save_dir, snapshot=None):
     """One dict per recorded run, oldest first."""
-    out = []
-    for f in sorted(glob.glob(os.path.join(save_dir, "stats", "sessions", "*_stats.xml"))):
-        try:
-            text = open(f, encoding="utf-8", errors="replace").read()
-        except OSError:
-            continue
-        m = re.search(r"<stats\b([^>]*)>", text)
-        if not m:
-            continue
-        a = _attrs(m.group(1))
-        bm = re.search(r"<biomes_visited>(.*?)</biomes_visited>", text, re.S)
-        biomes = re.findall(r'key="([^"]+)"', bm.group(1)) if bm else []
-        stamp = os.path.basename(f).split("_")[0]
-        try:
-            when = datetime.strptime(stamp, "%Y%m%d-%H%M%S")
-        except ValueError:
-            when = None
-        out.append({
-            "when": when, "dead": a.get("dead") == "1", "win": VICTORY_BIOME in biomes,
-            "killed_by": a.get("killed_by", "").strip(), "extra": a.get("killed_by_extra", "").strip(),
-            "playtime": _num(a.get("playtime")), "kills": int(_num(a.get("enemies_killed"))),
-            "x": _num(a.get("death_pos.x")), "y": _num(a.get("death_pos.y")),
-            "biomes": biomes, "hp": _num(a.get("hp")), "hearts": int(_num(a.get("heart_containers"))),
-            "items": int(_num(a.get("items"))), "teleports": int(_num(a.get("teleports"))),
-            "healed": _num(a.get("healed")),
-        })
-    return out
+    snap = snapshot if snapshot is not None else SaveSnapshot(save_dir)
+    return list(snap.runs)
 
 
 def fmt_time(seconds):
@@ -111,6 +99,12 @@ def summary(rs, translate=lambda k: k):
     }
 
 
+def _death_killer_label(killed_by):
+    who, _, how = (killed_by or "").partition("|")
+    who, how = who.strip(), how.strip()
+    return who or (how.capitalize() if how else "")
+
+
 def death_points(rs):
     """[(chunk x, chunk y, in a parallel world?)] for runs that ended in death."""
     pts = []
@@ -126,25 +120,37 @@ def death_points(rs):
     return pts
 
 
-def creature_records(save_dir, translate=lambda k: k):
-    """Lifetime tallies: who killed the most creatures, and what creatures die to."""
-    killers, causes = Counter(), Counter()
-    for f in glob.glob(os.path.join(save_dir, "stats", "stats_*.xml")):
-        name = os.path.basename(f)[6:-4]
-        try:
-            text = open(f, encoding="utf-8", errors="replace").read()
-        except OSError:
+def death_chunk_details(rs):
+    """{(cx, cy): (total_deaths, Counter of killers)} for main-world deaths."""
+    world_px = WORLD_W_CHUNKS * 512
+    counts = Counter()
+    killers = {}
+    for r in rs:
+        if not r["dead"] or (r["x"] == 0 and r["y"] == 0):
             continue
-        m = re.search(r"<Stats\b([^>]*)>", text)
-        if m:
-            k = int(_num(_attrs(m.group(1)).get("kills")))
-            if k and name not in ("player",):
-                killers[name] += k
-        dm = re.search(r"<death_map>(.*?)</death_map>", text, re.S)
-        if dm:
-            for key, val in re.findall(r'key="([^"]*)" value="(\d+)"', dm.group(1)):
-                cause = key.split("|")[-1].strip().lstrip("$")
-                causes[translate(cause) if cause else "unknown"] += int(val)
+        x = r["x"] + world_px / 2
+        if not (0 <= x < world_px):
+            continue
+        cx = int((x % world_px) // 512)
+        cy = int(r["y"] // 512) + MAP_OFFSET_Y
+        key = (cx, cy)
+        counts[key] += 1
+        lbl = _death_killer_label(r.get("killed_by"))
+        if lbl:
+            killers.setdefault(key, Counter())[lbl] += 1
+    return {k: (n, killers.get(k, Counter())) for k, n in counts.items()}
+
+
+def creature_records(save_dir, translate=lambda k: k, snapshot=None):
+    """Lifetime tallies: who killed the most creatures, and what creatures die to."""
+    snap = snapshot if snapshot is not None else SaveSnapshot(save_dir)
+    killers, causes = Counter(), Counter()
+    for name, info in snap.creature_stats.items():
+        if info["kills"] and name not in ("player",):
+            killers[name] += info["kills"]
+        for key, val in info["death_map"]:
+            cause = key.split("|")[-1].strip().lstrip("$")
+            causes[translate(cause) if cause else "unknown"] += val
     return killers.most_common(), causes.most_common()
 
 
@@ -164,11 +170,9 @@ def orbs(save_dir):
     return main, dict(parallel)
 
 
-def _wands_in(text):
-    """[(sprite path, name, [spell ids])] for each wand entity in an XML blob."""
-    wands = []
-    # split at entities tagged as wands
-    for m in re.finditer(r'<Entity\b[^>]*tags="[^"]*\bwand\b[^"]*"[^>]*>', text):
+def _extract_entity_blocks(text, tag_pattern):
+    """Yield (match, inner_body) for each <Entity ...> matching tag_pattern."""
+    for m in re.finditer(tag_pattern, text):
         start = m.end()
         depth, i = 1, start
         while depth and i < len(text):
@@ -182,12 +186,70 @@ def _wands_in(text):
             else:
                 depth -= 1
                 i = c + 9
-        body = text[start:i]
-        sprite = re.search(r'image_file="(data/items_gfx/wands/[^"]+)"', body)
-        name = re.search(r'ui_name="([^"$][^"]*)"', body)
-        spells = [s for s in re.findall(r'action_id="([A-Z0-9_]+)"', body)]
-        if sprite:
-            wands.append((sprite.group(1), name.group(1) if name else "Wand", spells))
+        yield m, text[start:i]
+
+
+def _parse_wand_body(body):
+    """Parse sprite, name, spells, and AbilityComponent stats from a wand XML blob."""
+    sprite = re.search(r'image_file="(data/items_gfx/wands/[^"]+)"', body)
+    if not sprite:
+        return None
+    name = re.search(r'ui_name="([^"$][^"]*)"', body)
+    # Extract stats from <AbilityComponent>, <gun_config>, <gunaction_config>
+    stats = {}
+    ab = re.search(r"<AbilityComponent\b([^>]*)>", body, re.S)
+    if ab:
+        aa = _attrs(ab.group(1))
+        if "mana_max" in aa:
+            stats["mana_max"] = int(round(_num(aa["mana_max"])))
+        if "mana_charge_speed" in aa:
+            stats["mana_charge"] = int(round(_num(aa["mana_charge_speed"])))
+    gc = re.search(r"<gun_config\b([^>]*)>", body, re.S)
+    if gc:
+        ga = _attrs(gc.group(1))
+        if "shuffle_deck_when_empty" in ga:
+            stats["shuffle"] = ga["shuffle_deck_when_empty"] not in ("0", "false", "")
+        if "actions_per_round" in ga:
+            stats["spells_per_cast"] = int(_num(ga["actions_per_round"], 1))
+        if "deck_capacity" in ga:
+            stats["capacity"] = int(_num(ga["deck_capacity"]))
+        if "reload_time" in ga:
+            stats["recharge"] = _num(ga["reload_time"]) / 60.0
+    gac = re.search(r"<gunaction_config\b([^>]*)>", body, re.S)
+    if gac:
+        ga = _attrs(gac.group(1))
+        if "fire_rate_wait" in ga:
+            stats["cast_delay"] = _num(ga["fire_rate_wait"]) / 60.0
+        if "spread_degrees" in ga:
+            stats["spread"] = _num(ga["spread_degrees"])
+
+    # Separate normal spells vs always-cast spells (permanently_attached="1")
+    spells, always_cast = [], []
+    found_cards = False
+    for _cm, cbody in _extract_entity_blocks(body, r'<Entity\b[^>]*tags="[^"]*\bcard_action\b[^"]*"[^>]*>'):
+        found_cards = True
+        am = re.search(r'action_id="([A-Z0-9_]+)"', cbody)
+        if not am:
+            continue
+        sid = am.group(1)
+        if 'permanently_attached="1"' in cbody:
+            always_cast.append(sid)
+        else:
+            spells.append(sid)
+    if not found_cards:
+        spells = re.findall(r'action_id="([A-Z0-9_]+)"', body)
+    if always_cast:
+        stats["always_cast"] = always_cast
+    return (sprite.group(1), name.group(1) if name else "Wand", spells, stats)
+
+
+def _wands_in(text):
+    """[(sprite path, name, [spell ids], stats dict)] for each wand entity in an XML blob."""
+    wands = []
+    for _m, body in _extract_entity_blocks(text, r'<Entity\b[^>]*tags="[^"]*\bwand\b[^"]*"[^>]*>'):
+        w = _parse_wand_body(body)
+        if w is not None:
+            wands.append(w)
     return wands
 
 
@@ -196,24 +258,110 @@ def bones(save_dir):
     out = []
     for f in sorted(glob.glob(os.path.join(save_dir, "persistent", "bones_new", "*.xml"))):
         try:
-            text = open(f, encoding="utf-8", errors="replace").read()
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
         except OSError:
             continue
         found = _wands_in(text)
         if not found:   # a bones file is usually a single wand entity at the root
-            sprite = re.search(r'image_file="(data/items_gfx/wands/[^"]+)"', text)
-            if sprite:
-                name = re.search(r'ui_name="([^"$][^"]*)"', text)
-                found = [(sprite.group(1), name.group(1) if name else "Wand",
-                          re.findall(r'action_id="([A-Z0-9_]+)"', text))]
+            w = _parse_wand_body(text)
+            if w is not None:
+                found = [w]
         out += found
     return out
 
 
-def current_run(save_dir):
-    """HP, gold, wands, perks and orbs of the run in progress (None if there is none)."""
+def _read_stream_seed(save_dir):
+    """Read the active world seed from save00/world/.stream_info (big-endian header)."""
+    path = os.path.join(save_dir, "world", ".stream_info")
     try:
-        ptext = open(os.path.join(save_dir, "player.xml"), encoding="utf-8", errors="replace").read()
+        with open(path, "rb") as f:
+            hdr = f.read(8)
+        if len(hdr) == 8:
+            ver, seed = struct.unpack(">2I", hdr)
+            if 1 <= ver <= 100 and seed > 0:
+                return str(seed)
+    except OSError:
+        pass
+    return ""
+
+
+def _parse_world_state(save_dir):
+    """Parse perks, pickup counts, orbs, seed, fungal shifts, NG+, gods, and transformations."""
+    info = {
+        "perks": [], "perk_counts": {}, "orbs": [], "seed": "",
+        "shifts": [], "ng_plus": 0, "gods_enraged": False,
+        "transformations": [], "halo": 0,
+    }
+    try:
+        with open(os.path.join(save_dir, "world_state.xml"), encoding="utf-8", errors="replace") as f:
+            wtext = f.read()
+    except OSError:
+        info["seed"] = _read_stream_seed(save_dir)
+        return info
+
+    # lua_globals key/value map
+    lua_globals = {}
+    lg = re.search(r"<lua_globals>(.*?)</lua_globals>", wtext, re.S)
+    if lg:
+        for k, v in re.findall(r'key="([^"]+)"\s+value="([^"]*)"', lg.group(1)):
+            lua_globals[k] = v
+
+    perks = sorted({p for p in re.findall(r"PERK_PICKED_([A-Z0-9_]+)", wtext)
+                    if not p.endswith("_PICKUP_COUNT")})
+    perk_counts = {}
+    for p in perks:
+        raw = lua_globals.get(f"PERK_PICKED_{p}_PICKUP_COUNT")
+        perk_counts[p] = int(_num(raw, 1)) if raw is not None else 1
+    info["perks"] = perks
+    info["perk_counts"] = perk_counts
+
+    om = re.search(r"<orbs_found_thisrun>(.*?)</orbs_found_thisrun>", wtext, re.S)
+    if om:
+        info["orbs"] = [int(x) for x in re.findall(r"-?\d+", om.group(1))]
+
+    # Fungal shifts: <changed_materials><string>from</string><string>to</string>...</changed_materials>
+    cm = re.search(r"<changed_materials>(.*?)</changed_materials>", wtext, re.S)
+    if cm:
+        mats = re.findall(r"<string>([^<]+)</string>", cm.group(1))
+        info["shifts"] = [(mats[i], mats[i + 1]) for i in range(0, len(mats) - 1, 2)]
+
+    # Seed from world_state.xml attribute if present, else world/.stream_info
+    sm = re.search(r'world_seed="(\d+)"', wtext)
+    info["seed"] = sm.group(1) if sm and sm.group(1) != "0" else _read_stream_seed(save_dir)
+
+    info["ng_plus"] = int(_num(lua_globals.get("NEW_GAME_PLUS_COUNT"), 0))
+    info["gods_enraged"] = (
+        "workshop_gods_enraged" in wtext
+        or lua_globals.get("WORKSHOP_GODS_ENRAGED") not in (None, "", "0")
+    )
+
+    # Transformation progress (prefer game's own lua_globals counters, fall back to perk counts)
+    trans = []
+    for label, gkey, req_perks, target in _TRANSFORMATION_PERKS:
+        if gkey in lua_globals:
+            lvl = int(_num(lua_globals[gkey]))
+        else:
+            lvl = sum(perk_counts.get(p, 0) for p in req_perks)
+        if lvl > 0:
+            missing = [p for p in req_perks if perk_counts.get(p, 0) == 0]
+            trans.append((label, lvl, target, missing))
+    info["transformations"] = trans
+
+    if "PLAYER_HALO_LEVEL" in lua_globals:
+        info["halo"] = int(_num(lua_globals["PLAYER_HALO_LEVEL"]))
+    else:
+        plus = sum(perk_counts.get(p, 0) for p in _HALO_PLUS)
+        minus = sum(perk_counts.get(p, 0) for p in _HALO_MINUS)
+        info["halo"] = plus - minus
+    return info
+
+
+def current_run(save_dir):
+    """HP, gold, wands, perks, orbs, seed, shifts and transformations of the active run (or None)."""
+    try:
+        with open(os.path.join(save_dir, "player.xml"), encoding="utf-8", errors="replace") as f:
+            ptext = f.read()
     except OSError:
         return None
     dm = re.search(r"<DamageModelComponent\b([^>]*)>", ptext, re.S)
@@ -223,16 +371,35 @@ def current_run(save_dir):
     q = ptext.find('name="inventory_quick"')
     full = ptext.find('name="inventory_full"')
     wands = _wands_in(ptext[q:full if full > q else len(ptext)]) if q >= 0 else []
-    perks, orbs_now = [], []
-    try:
-        wtext = open(os.path.join(save_dir, "world_state.xml"), encoding="utf-8", errors="replace").read()
-        perks = sorted({p for p in re.findall(r"PERK_PICKED_([A-Z0-9_]+)", wtext) if not p.endswith("_PICKUP_COUNT")})
-        om = re.search(r"<orbs_found_thisrun>(.*?)</orbs_found_thisrun>", wtext, re.S)
-        if om:
-            orbs_now = [int(x) for x in re.findall(r"-?\d+", om.group(1))]
-    except OSError:
-        pass
+    ws = _parse_world_state(save_dir)
     return {
         "hp": _num(da.get("hp")) * 25, "max_hp": _num(da.get("max_hp")) * 25,
-        "gold": int(_num(wa.get("money"))), "wands": wands, "perks": perks, "orbs": orbs_now,
+        "gold": int(_num(wa.get("money"))), "wands": wands,
+        "perks": ws["perks"], "perk_counts": ws["perk_counts"],
+        "orbs": ws["orbs"], "seed": ws["seed"], "shifts": ws["shifts"],
+        "ng_plus": ws["ng_plus"], "gods_enraged": ws["gods_enraged"],
+        "transformations": ws["transformations"], "halo": ws["halo"],
     }
+
+
+def format_wand_stats(stats):
+    """Readable summary lines for a wand's AbilityComponent stats dict."""
+    if not stats:
+        return []
+    lines = []
+    if "shuffle" in stats:
+        lines.append("Shuffle: " + ("Yes" if stats["shuffle"] else "No"))
+    if "spells_per_cast" in stats:
+        lines.append(f"Spells/Cast: {stats['spells_per_cast']}")
+    if "cast_delay" in stats:
+        lines.append(f"Cast delay: {stats['cast_delay']:.2f}s")
+    if "recharge" in stats:
+        lines.append(f"Recharge time: {stats['recharge']:.2f}s")
+    if "mana_max" in stats:
+        chg = f"  (+{stats['mana_charge']}/s)" if "mana_charge" in stats else ""
+        lines.append(f"Mana max: {stats['mana_max']:,}{chg}")
+    if "capacity" in stats:
+        lines.append(f"Capacity: {stats['capacity']}")
+    if "spread" in stats:
+        lines.append(f"Spread: {stats['spread']:.1f} deg")
+    return lines

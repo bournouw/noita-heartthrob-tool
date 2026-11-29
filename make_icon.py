@@ -3,20 +3,20 @@
 The icon is generated locally instead of being stored in the repository, because it is game art.
 Usage:  python make_icon.py  [path to Noita install]
 """
+import os
 import sys
 
 from PIL import Image
 
 from noita_assets import Wak, find_noita_install
-import os
 
 
 def main():
     install = find_noita_install(sys.argv[1] if len(sys.argv) > 1 else None)
     if not install:
         sys.exit("Noita install not found. Pass its folder as an argument.")
-    wak = Wak(os.path.join(install, "data", "data.wak"))
-    ic = wak.image("data/ui_gfx/animal_icons/wizard_hearty.png")
+    with Wak(os.path.join(install, "data", "data.wak")) as wak:
+        ic = wak.image("data/ui_gfx/animal_icons/wizard_hearty.png")
     ic = ic.crop(ic.getbbox())
     side = max(ic.size) + 2
     sq = Image.new("RGBA", (side, side))

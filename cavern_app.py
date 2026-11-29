@@ -1,21 +1,27 @@
 """Cavern-themed tracker window, drawn with the player's own Noita graphics.
 
-Dashboard layout: all four sections (pillars, perks, spells, enemies) are on
-screen at once. The selected section gets the large area; the other three shrink
+Dashboard layout: all sections (pillars, perks, spells, enemies, stats) are on
+screen at once. The selected section gets the large area; the others shrink
 into previews beside it. Everything is scaled to fit the window, so nothing ever
 needs scrolling. Pixel art uses whole-number scaling when close, otherwise a
 sharp-pixel fractional scale.
 """
+import io
 import os
+import subprocess
+import sys
+import threading
 import tkinter as tk
+import webbrowser
 from datetime import date
 from tkinter import filedialog
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageTk
 
 import render as R
+import save_extras as X
 import save_stats
-from pillar_data import PILLARS
+from pillar_data import PILLARS, wiki_source
 
 PANEL_MIN, PANEL_MAX = 256, 320
 ROW_H = 11
@@ -32,12 +38,6 @@ GROUP_COLORS = {
     "Multicast": (190, 190, 120), "Material": (120, 200, 140), "Other": (170, 150, 200),
     "Utility": (140, 200, 210), "Passive": (200, 140, 180), "Perks": (233, 196, 106), "Creatures": (200, 120, 110),
 }
-
-
-def _ghost_icon(img):
-    g = ImageEnhance.Brightness(img.convert("LA").convert("RGBA")).enhance(0.45)
-    g.putalpha(img.getchannel("A").point(lambda v: v * 55 // 100))
-    return g
 
 
 def _groups(items):
@@ -101,16 +101,80 @@ def _scaled(img, k):
     return img.resize(size, Image.LANCZOS)
 
 
+def _copy_image_to_clipboard(img):
+    """Copy a PIL Image to the system clipboard. Returns (ok, error_message)."""
+    rgb = img.convert("RGB")
+    if os.name == "nt":
+        try:
+            import ctypes
+            buf = io.BytesIO()
+            rgb.save(buf, "BMP")
+            dib = buf.getvalue()[14:]  # strip 14-byte BMP file header -> CF_DIB
+            CF_DIB = 8
+            GMEM_MOVEABLE = 0x0002
+            k32 = ctypes.windll.kernel32
+            u32 = ctypes.windll.user32
+            hmem = k32.GlobalAlloc(GMEM_MOVEABLE, len(dib))
+            if not hmem:
+                return False, "GlobalAlloc failed"
+            ptr = k32.GlobalLock(hmem)
+            ctypes.memmove(ptr, dib, len(dib))
+            k32.GlobalUnlock(hmem)
+            if not u32.OpenClipboard(0):
+                k32.GlobalFree(hmem)
+                return False, "Could not open clipboard"
+            try:
+                u32.EmptyClipboard()
+                u32.SetClipboardData(CF_DIB, hmem)
+            finally:
+                u32.CloseClipboard()
+            return True, ""
+        except Exception as e:
+            return False, str(e)
+    buf = io.BytesIO()
+    rgb.save(buf, "PNG")
+    png_bytes = buf.getvalue()
+    if sys.platform == "darwin":
+        try:
+            import tempfile
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                tf.write(png_bytes)
+                tpath = tf.name
+            try:
+                script = f'set the clipboard to (read (POSIX file "{tpath}") as «class PNGf»)'
+                res = subprocess.run(["osascript", "-e", script], capture_output=True, timeout=5)
+                if res.returncode == 0:
+                    return True, ""
+                return False, res.stderr.decode("utf-8", "replace").strip() or "osascript failed"
+            finally:
+                try:
+                    os.unlink(tpath)
+                except OSError:
+                    pass
+        except Exception as e:
+            return False, str(e)
+    # Linux: try wl-copy (Wayland) or xclip (X11)
+    for cmd in (["wl-copy", "--type", "image/png"], ["xclip", "-selection", "clipboard", "-t", "image/png"]):
+        try:
+            res = subprocess.run(cmd, input=png_bytes, capture_output=True, timeout=5)
+            if res.returncode == 0:
+                return True, ""
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False, "No clipboard image utility found (install wl-copy or xclip)"
+
+
 class CavernApp:
     def __init__(self, root, assets, ctx, catalog=None):
-        """ctx supplies: get_flags(), flags_dir(), save_dir(), choose_save(), refresh_from_disk()."""
+        """ctx supplies: get_flags(), flags_dir(), save_dir(), choose_save(), refresh_from_disk(), cfg."""
         self.root = root
         self.a = assets
         self.ctx = ctx
         self.cat = catalog
         self.art = R.PieceArt(assets)
         old_gold = R.GOLD
-        R.set_theme(assets, "wizard")
+        self._wizard_theme = R.set_theme(assets, "wizard")
+        self._cave_theme = R.make_theme(assets, "cave")
         self.LABEL_COLORS = {k: (R.GOLD if v == old_gold else v) for k, v in self.LABEL_COLORS.items()}
         self.ui = 1
         self.cw, self.ch = 1000, 800
@@ -119,32 +183,57 @@ class CavernApp:
         self.panel_origin = (0, 0)
         self.tabs_origin = (8, 6)
         self._list_rect = (0, 0, 0, 0)
-        self.tab = "pillars"
+        saved_tab = getattr(ctx, "cfg", {}).get("tab", "pillars")
+        valid_tabs = {k for k, _ in TABS if k == "pillars" or catalog is not None}
+        self.tab = saved_tab if saved_tab in valid_tabs else "pillars"
         self.hover = None        # ("piece", key) | ("row", n) | ("btn", name) | ("tab", name) | ("section", name)
         self.selected = None     # key of the pinned item
         self.scroll = 0
         self.message = ""
         self.boxes = {}          # key -> rect in screen pixels
+        self._section_boxes = {} # section name -> [(key, rect), ...] for fast hit testing
         self.sections = {}       # section name -> rect in screen pixels
         self.buttons, self.tabs, self.rows = {}, {}, []
         self.missing = []
         self.progress = None
+        self.stats = None
+        self.statsdata = None
         self._scene_assets = None
+        self._scene_lock = threading.Lock()
         self._bg_cache = {}
         self._content_cache = {}
-        self._ghost_cache = {}
         self._size = None
         self._resize_job = None
+        self._flash_job = None
+        self._sel_job = None
+        self._reload_busy = False
+        self._search_text = ""
+        self._missing_only = False
+        self._search_visible = False
+
+        # Session cache (persisted alongside config.json if available)
+        from save_cache import SessionCache
+        cache_path = None
+        if hasattr(ctx, "cache_path"):
+            cache_path = ctx.cache_path()
+        self._session_cache = SessionCache(cache_path)
 
         root.title("Noita Heartthrob Tool")
         root.configure(bg="black")
         root.minsize(800, 560)
-        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        root.geometry(f"{int(sw * 0.85)}x{int(sh * 0.85)}+{int(sw * 0.05)}+{int(sh * 0.04)}")
-        try:
-            root.state("zoomed")   # maximise to the work area (taskbar excluded)
-        except tk.TclError:
-            pass
+        geom = getattr(ctx, "cfg", {}).get("geometry")
+        if geom:
+            try:
+                root.geometry(geom)
+            except tk.TclError:
+                geom = None
+        if not geom:
+            sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+            root.geometry(f"{int(sw * 0.85)}x{int(sh * 0.85)}+{int(sw * 0.05)}+{int(sh * 0.04)}")
+            try:
+                root.state("zoomed")   # maximise to the work area (taskbar excluded)
+            except tk.TclError:
+                pass
         self.canvas = tk.Canvas(root, bg="black", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.bg_item = self.canvas.create_image(0, 0, anchor="nw")
@@ -167,6 +256,8 @@ class CavernApp:
         self._selecting = False
         self._tip_cache = {}
         self._tip_text = None
+        self._build_search_bar()
+
         self.canvas.bind("<Motion>", self.on_motion)
         self.canvas.bind("<Leave>", lambda e: self.set_hover(None))
         self.canvas.bind("<Button-1>", self.on_click)
@@ -174,9 +265,20 @@ class CavernApp:
         self.canvas.bind("<ButtonRelease-1>", lambda e: setattr(self, "_selecting", False))
         self.canvas.bind("<Double-Button-1>", self.on_double)
         self.canvas.bind("<Button-3>", self.on_right_click)
-        root.bind("<Control-c>", lambda e: self.copy_selection())
-        root.bind("<Control-a>", lambda e: self.select_all())
+        self.canvas.bind("<Button-2>", self.on_right_click)  # macOS right-click
+        root.bind("<Control-c>", lambda e: self._on_copy_key())
+        root.bind("<Control-a>", lambda e: self._on_select_all_key())
+        root.bind("<Control-f>", lambda e: self.open_search())
+        root.bind("<Control-m>", lambda e: self.toggle_missing_only())
+        root.bind("<Control-r>", lambda e: self._manual_refresh())
+        root.bind("<F5>", lambda e: self._manual_refresh())
+        root.bind("<Escape>", lambda e: self._on_escape())
+        root.bind("<Key>", self._on_key)
+        root.bind("<Up>", lambda e: self._step_missing(-1))
+        root.bind("<Down>", lambda e: self._step_missing(1))
         self.canvas.bind("<MouseWheel>", self.on_wheel)
+        self.canvas.bind("<Button-4>", lambda e: self._scroll_missing(-3))
+        self.canvas.bind("<Button-5>", lambda e: self._scroll_missing(3))
         self.canvas.bind("<Configure>", self._on_configure)
         root.update_idletasks()
         self.reload()
@@ -184,12 +286,189 @@ class CavernApp:
             self._warm_queue = list(self.cat.spells) + list(self.cat.enemies)
             self.root.after(400, self._warm_heatmaps)
 
+    def _build_search_bar(self):
+        """Compact dark search & missing-only overlay bar toggled with Ctrl+F or /."""
+        self._search_frame = tk.Frame(self.canvas, bg="#1a1224", highlightbackground="#8a6eb4", highlightthickness=1)
+        tk.Label(self._search_frame, text="Filter:", bg="#1a1224", fg="#c9a0ff",
+                 font=("Segoe UI", 9, "bold")).pack(side="left", padx=(6, 4))
+        self._search_var = tk.StringVar()
+        self._search_var.trace_add("write", lambda *_: self._on_search_change())
+        self._search_entry = tk.Entry(
+            self._search_frame, textvariable=self._search_var, width=22,
+            bg="#261a36", fg="#ded6ec", insertbackground="#c9a0ff", relief="flat", font=("Segoe UI", 9),
+        )
+        self._search_entry.pack(side="left", padx=(0, 6), pady=3)
+        self._missing_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            self._search_frame, text="Missing only", variable=self._missing_var,
+            command=self._on_search_change, bg="#1a1224", fg="#ded6ec", selectcolor="#3a2a4e",
+            activebackground="#1a1224", activeforeground="#c9a0ff", font=("Segoe UI", 9),
+        ).pack(side="left", padx=(0, 4))
+        tk.Button(
+            self._search_frame, text="x", command=self.close_search,
+            bg="#261a36", fg="#c9a0ff", relief="flat", font=("Segoe UI", 8, "bold"), padx=4,
+        ).pack(side="left", padx=(0, 4))
+        self._search_win = self.canvas.create_window(0, 0, window=self._search_frame, anchor="ne", state="hidden")
+
+    def _place_search_bar(self):
+        if self._search_visible:
+            x = max(240, self.cw - self.panel_phys - 10)
+            y = self.tabs_origin[1]
+            self.canvas.coords(self._search_win, x, y)
+            self.canvas.itemconfigure(self._search_win, state="normal")
+            self.canvas.tag_raise(self._search_win)
+        else:
+            self.canvas.itemconfigure(self._search_win, state="hidden")
+
+    def open_search(self):
+        self._search_visible = True
+        self._place_search_bar()
+        self._search_entry.focus_set()
+        self._search_entry.select_range(0, "end")
+
+    def close_search(self):
+        self._search_visible = False
+        self._place_search_bar()
+        if self._search_var.get() or self._missing_var.get():
+            self._search_var.set("")
+            self._missing_var.set(False)
+            self._on_search_change()
+        self.canvas.focus_set()
+
+    def toggle_missing_only(self):
+        self._missing_var.set(not self._missing_var.get())
+        if self._missing_var.get() and not self._search_visible:
+            self._search_visible = True
+            self._place_search_bar()
+        self._on_search_change()
+
+    def _on_search_change(self):
+        q = self._search_var.get().strip().lower()
+        mo = self._missing_var.get()
+        if q == self._search_text and mo == self._missing_only:
+            return
+        self._search_text = q
+        self._missing_only = mo
+        self._content_cache.clear()
+        self._compute_missing()
+        self.draw_static()
+        self.draw_panel()
+
+    def _matches_item(self, item):
+        if self._missing_only and self.progress and self.progress.unlocked(item):
+            return False
+        q = self._search_text
+        if not q:
+            return True
+        if q in (item.name or "").lower() or q in (item.key or "").lower() or q in (item.group or "").lower():
+            return True
+        if item.desc and q in item.desc.lower():
+            return True
+        if self.cat is not None:
+            if item.kind == "enemy":
+                biomes = self.cat.enemy_biomes.get(item.key, ())
+                if any(q in b.lower() for b in biomes):
+                    return True
+            elif item.kind == "spell":
+                off = 0 if item.extra.get("type") == "ACTION_TYPE_PROJECTILE" else 1
+                for lv, _p in self.cat._spell_tiers(item):
+                    if any(q in b.lower() for b in self.cat.wand_biomes.get(lv - off, ())):
+                        return True
+        return False
+
+    def _matches_pillar(self, pi, i):
+        pname, _c, pieces = PILLARS[pi]
+        flag, label, name, how = pieces[i]
+        if self._missing_only and flag in self.flags:
+            return False
+        q = self._search_text
+        if not q:
+            return True
+        return q in name.lower() or q in label.lower() or q in flag.lower() or q in pname.lower() or q in how.lower()
+
     def _warm_heatmaps(self):
         for _ in range(12):
             if not self._warm_queue:
                 return
             self.cat.heat_map(self._warm_queue.pop())
         self.root.after(15, self._warm_heatmaps)
+
+    def _search_focused(self):
+        try:
+            return self.root.focus_get() is self._search_entry
+        except Exception:
+            return False
+
+    def _on_copy_key(self):
+        if self._search_focused():
+            return
+        self.copy_selection()
+
+    def _on_select_all_key(self):
+        if self._search_focused():
+            return
+        self.select_all()
+
+    def _on_escape(self):
+        if self._search_visible:
+            self.close_search()
+        elif self.selected is not None:
+            self.selected = None
+            self.draw_panel()
+
+    def _on_key(self, ev):
+        if self._search_focused():
+            return
+        ch = (ev.char or "").lower()
+        if not ch:
+            return
+        if ch == "/":
+            self.open_search()
+            return
+        if ch in "12345":
+            idx = int(ch) - 1
+            if idx < len(TABS):
+                key = TABS[idx][0]
+                if key == "pillars" or self.cat is not None:
+                    self.switch_tab(key)
+            return
+        if ch == "w":
+            self.open_focused_wiki()
+
+    def _step_missing(self, delta):
+        if self._search_focused() or not self.missing or self.tab == "stats":
+            return
+        if self.selected in self.missing:
+            idx = self.missing.index(self.selected) + delta
+        else:
+            idx = 0 if delta > 0 else len(self.missing) - 1
+        idx = max(0, min(len(self.missing) - 1, idx))
+        self.selected = self.missing[idx]
+        vis = getattr(self, "_visible_rows", 5)
+        if idx < self.scroll:
+            self.scroll = idx
+        elif idx >= self.scroll + vis:
+            self.scroll = idx - vis + 1
+        self.draw_panel()
+
+    def _manual_refresh(self):
+        self.ctx.refresh_from_disk()
+        self.message = "Refreshed from save."
+        self.reload()
+
+    def persist_state(self):
+        """Save window geometry and active tab to config.json."""
+        cfg = getattr(self.ctx, "cfg", None)
+        if cfg is None:
+            return
+        cfg["tab"] = self.tab
+        try:
+            if self.root.state() == "normal":
+                cfg["geometry"] = self.root.geometry()
+        except tk.TclError:
+            pass
+        if hasattr(self.ctx, "save_cfg"):
+            self.ctx.save_cfg()
 
     # ------------------------------------------------------------ layout
     def _on_configure(self, _ev):
@@ -202,6 +481,7 @@ class CavernApp:
         if self.relayout():
             self.draw_static()
             self.draw_panel()
+            self._place_search_bar()
 
     def relayout(self, force=False):
         """Read the window size and pick the text scale. True if anything changed."""
@@ -221,7 +501,7 @@ class CavernApp:
         return True
 
     def section_boxes(self):
-        """Screen rectangles (x, y, w, h) for the selected section and the three previews."""
+        """Screen rectangles (x, y, w, h) for the selected section and the previews."""
         u = self.ui
         top = self.tabs_origin[1] + (BTN_H + 2) * u + 6 * u
         left = 8
@@ -250,16 +530,27 @@ class CavernApp:
         return boxes
 
     # ------------------------------------------------------------ data
-    def reload(self):
-        self.flags = self.ctx.get_flags()
-        save = self.ctx.save_dir()
-        self.stats = save_stats.aggregate(save, self.a.enemy_name) if save else None
-        self.unlocked = sum(1 for _n, _c, ps in PILLARS for p in ps if p[0] in self.flags)
+    def _load_save_bundle(self, save, flags):
+        """Single-pass save load safe to run on a worker thread."""
+        snap = self._session_cache.load_snapshot(save) if save else None
+        stats = save_stats.aggregate(save, self.a.enemy_name, snapshot=snap) if save else None
+        unlocked = sum(1 for _n, _c, ps in PILLARS for p in ps if p[0] in flags)
+        progress = statsdata = None
         if self.cat is not None:
             from progress_data import Progress
-            self.progress = Progress(self.cat, self.flags, save)
             import stats_view
-            self.statsdata = stats_view.StatsData(self.cat, save)
+            progress = Progress(self.cat, flags, save, snapshot=snap)
+            statsdata = stats_view.StatsData(self.cat, save, snapshot=snap)
+        return flags, stats, unlocked, progress, statsdata
+
+    def _apply_save_bundle(self, bundle):
+        flags, stats, unlocked, progress, statsdata = bundle
+        self.flags = flags
+        self.stats = stats
+        self.unlocked = unlocked
+        if self.cat is not None:
+            self.progress = progress
+            self.statsdata = statsdata
         self._content_cache.clear()
         self._info_cache.clear()
         self._info_version += 1
@@ -267,6 +558,42 @@ class CavernApp:
         self.relayout(force=True)
         self.draw_static()
         self.draw_panel()
+        self._place_search_bar()
+
+    def reload(self):
+        flags = set(self.ctx.get_flags())
+        save = self.ctx.save_dir()
+        self._apply_save_bundle(self._load_save_bundle(save, flags))
+
+    def reload_async(self, message=None):
+        """Refresh save data on a background thread so auto-polling never stalls Tk."""
+        if self._reload_busy:
+            return
+        self._reload_busy = True
+        done = []
+
+        def worker():
+            try:
+                self.ctx.refresh_from_disk()
+                flags = set(self.ctx.get_flags())
+                save = self.ctx.save_dir()
+                done.append(self._load_save_bundle(save, flags))
+            except Exception:
+                done.append(None)
+
+        def poll():
+            if not done:
+                self.root.after(20, poll)
+                return
+            self._reload_busy = False
+            bundle = done[0]
+            if bundle is not None:
+                if message is not None:
+                    self.message = message
+                self._apply_save_bundle(bundle)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.root.after(20, poll)
 
     def _tab_items(self, tab):
         if self.cat is None:
@@ -275,15 +602,18 @@ class CavernApp:
                 "enemies": self.cat.enemies}.get(tab, [])
 
     def _compute_missing(self):
+        q = self._search_text
         if self.tab == "stats":
             names = self.statsdata.never if getattr(self, "statsdata", None) else []
-            self.missing = [("stats", n) for n in names]
+            self.missing = [("stats", n) for n in names if (not q or q in n.lower())]
         elif self.tab == "pillars":
             self.missing = [("pillar", pi, i) for pi, (_n, _c, ps) in enumerate(PILLARS)
-                            for i, p in enumerate(ps) if p[0] not in self.flags]
+                            for i, p in enumerate(ps)
+                            if p[0] not in self.flags and self._matches_pillar(pi, i)]
         else:
             items = self._tab_items(self.tab)
-            self.missing = [(self.tab, n) for n, it in enumerate(items) if not self.progress.unlocked(it)]
+            self.missing = [(self.tab, n) for n, it in enumerate(items)
+                            if not self.progress.unlocked(it) and self._matches_item(it)]
         self.scroll = min(self.scroll, max(0, len(self.missing) - 1))
 
     def tab_count(self, tab):
@@ -318,10 +648,9 @@ class CavernApp:
             W, H = max(1, int(cw / s)), max(1, int(ch / s))
             img, torches = R.draw_wizard_den(self.a, W, H)
             lx, ly = int(light_center[0] / s), int(light_center[1] / s)
-            light = R.radial_light(W, H, lx, ly, max(300, W // 3), R.WIZARD_LIGHT, 0.45)
-            img = R.add_light(img, light)
-            for tx, ty in torches:      # soft glow around each ghostly torch
-                img = R.add_light(img, R.radial_light(W, H, tx, ty, 70, R.GHOST_FLAME, 0.35))
+            lights = [(lx, ly, max(300, W // 3), R.WIZARD_LIGHT, 0.45)]
+            lights += [(tx, ty, 70, R.GHOST_FLAME, 0.35) for tx, ty in torches]
+            img = R.add_lights(img, lights)
             img = Image.composite(img, Image.new("RGBA", img.size, (0, 0, 0, 255)), R.vignette(W, H, 0.45))
             big = _scaled(img, s)
             if big.size != (cw, ch):
@@ -329,42 +658,48 @@ class CavernApp:
             self._bg_cache[key] = big
         return self._bg_cache[key].copy()
 
-    def _grid_cell(self, item, ok):
-        bg = self.cat.bg(item)
-        icon = self.cat.icon(item)
+    def _grid_cell(self, item, ok, dimmed=False):
+        bg = self.cat.bg(item) if ok else self.cat.bg_dim(item)
+        icon = self.cat.icon(item) if ok else self.cat.ghost_icon(item)
         cell = Image.new("RGBA", (CELL, CELL))
         if bg is not None:
-            cell.alpha_composite(bg if ok else ImageEnhance.Brightness(bg).enhance(0.35), (0, 0))
+            cell.alpha_composite(bg, (0, 0))
         if icon is not None:
-            if not ok:
-                g = self._ghost_cache.get(item.icon)
-                if g is None:
-                    g = self._ghost_cache[item.icon] = _ghost_icon(icon)
-                icon = g
             cell.alpha_composite(icon, ((CELL - icon.width) // 2, (CELL - icon.height) // 2))
+        if dimmed:
+            cell.putalpha(cell.getchannel("A").point(lambda v: v * 28 // 100))
         return cell
 
     # ------------------------------------------------------------ section content
     def _pillars_content(self):
         """All six pillars on a transparent image (game pixels) plus piece rects."""
-        if "pillars" not in self._content_cache:
+        ck = ("pillars", self._search_text, self._missing_only)
+        if ck not in self._content_cache:
             w = R.PILLARS_W + 20
             h = (max(len(p[2]) for p in PILLARS) + 1) * R.PIECE + R.LABEL_H + 8
             img = Image.new("RGBA", (w, h))
-            boxes = R.draw_pillars(img, self.a, self.art, self.flags, 10, h - 2)
-            self._content_cache["pillars"] = (img, {("pillar",) + k: v for k, v in boxes.items()})
-        return self._content_cache["pillars"]
+            boxes = R.draw_pillars(img, self.a, self.art, self.flags, 10, h - 2, theme=self._wizard_theme)
+            if self._search_text or self._missing_only:
+                dim_overlay = Image.new("RGBA", (R.PIECE, R.PIECE), (10, 6, 16, 175))
+                for (pi, i), (bx, by, _bw, _bh) in boxes.items():
+                    if not self._matches_pillar(pi, i):
+                        img.alpha_composite(dim_overlay, (bx, by))
+            self._content_cache[ck] = (img, {("pillar",) + k: v for k, v in boxes.items()})
+        return self._content_cache[ck]
 
     def _stats_content(self, box_w, box_h):
         import stats_view
         max_w = stats_view.best_layout(box_w, box_h)
         key = ("stats", max_w)
         if key not in self._content_cache:
-            self._content_cache[key] = (stats_view.render(self.a, self.cat, self.statsdata, max_w), {})
+            self._content_cache[key] = stats_view.render_with_rects(
+                self.a, self.cat, self.statsdata, max_w, theme=self._wizard_theme
+            )
         return self._content_cache[key]
 
     def _grid_content(self, tab, per_row):
-        key = (tab, per_row)
+        filtering = bool(self._search_text or self._missing_only)
+        key = (tab, per_row, self._search_text, self._missing_only)
         if key not in self._content_cache:
             f = self.a.font
             items = self._tab_items(tab)
@@ -385,7 +720,9 @@ class CavernApp:
                 for k, n in enumerate(idxs):
                     cx = x0 + (k % per_row) * (CELL + GAP)
                     cy = y + (k // per_row) * (CELL + GAP)
-                    img.alpha_composite(self._grid_cell(items[n], self.progress.unlocked(items[n])), (cx, cy))
+                    it = items[n]
+                    dimmed = filtering and not self._matches_item(it)
+                    img.alpha_composite(self._grid_cell(it, self.progress.unlocked(it), dimmed=dimmed), (cx, cy))
                     rects[(tab, n)] = (cx, cy, CELL, CELL)
                 rows = (len(idxs) + per_row - 1) // per_row
                 y += rows * (CELL + GAP) + (4 if headers else 0)
@@ -394,8 +731,9 @@ class CavernApp:
 
     def _fit_grid(self, tab, bw, bh):
         """Icons-per-row that lets the whole grid be drawn biggest inside bw x bh."""
-        groups = _groups(self._tab_items(tab))
-        n = len(self._tab_items(tab))
+        items = self._tab_items(tab)
+        groups = _groups(items)
+        n = len(items)
         best = None
         for per_row in range(3, max(4, n) + 1):
             w, h = _grid_size(groups, per_row)
@@ -415,11 +753,11 @@ class CavernApp:
         img = self._background((mx + mw // 2, my + mh * 2 // 3))
         self.sections = {}
         self.boxes = {}
+        self._section_boxes = {}
         title_h = 13 * u
         for name, (x, y, w, h) in boxes.items():
             focused = name == self.tab
-            hot = False
-            frame = R.nine_slice(self.a.frame_hi if (focused or hot) else self.a.frame,
+            frame = R.nine_slice(self.a.frame_hi if focused else self.a.frame,
                                  max(10, w // u), max(10, h // u))
             # see-through panels so the cavern shows: the pillars stand right in the cave,
             # the icon grids get a light tint for readability
@@ -444,7 +782,7 @@ class CavernApp:
             if name == "pillars" and focused:
                 # the big title over the pillars, as on the original pillar view
                 t = Image.new("RGBA", (max(10, w // u), 34))
-                R.draw_title(t, self.a, t.width // 2, 2, self.unlocked)
+                R.draw_title(t, self.a, t.width // 2, 2, self.unlocked, theme=self._wizard_theme)
                 tb = _scaled(t, u)
                 img.alpha_composite(tb, (x, y + title_h))
                 iy += tb.height
@@ -466,8 +804,12 @@ class CavernApp:
             oy = iy + (ih - pic.height) // 2 if name != "pillars" else iy + ih - pic.height
             img.alpha_composite(pic, (int(ox), int(oy)))
             self.sections[name] = (x, y, w, h)
+            sec_list = []
             for key, (rx, ry, rw, rh) in rects.items():
-                self.boxes[key] = (ox + rx * k, oy + ry * k, rw * k, rh * k)
+                rect = (ox + rx * k, oy + ry * k, rw * k, rh * k)
+                self.boxes[key] = rect
+                sec_list.append((key, rect))
+            self._section_boxes[name] = sec_list
         if not self.ctx.flags_dir():
             cx, cy = mx + mw // 2, my + mh // 2
             msg = Image.new("RGBA", (260, 34))
@@ -498,7 +840,7 @@ class CavernApp:
             f.draw(strip, (x + 7, 4), text, col)
             self.tabs[key] = (x, 0, w, BTN_H + 2)
             x += w + 4
-        hint = "click a tab or a preview to expand it"
+        hint = "Ctrl+F filter  |  1-5 tabs  |  W wiki"
         if x + f.width(hint) + 12 < strip.width:
             f.draw(strip, (x + 8, 4), hint, R.DIM)
         # drawn straight into the background image (no see-through layer of its own)
@@ -514,30 +856,53 @@ class CavernApp:
         if self.selected:          # a clicked (pinned) entry keeps the details until another click
             return self.selected
         if self.hover and self.hover[0] == "piece":
-            return self.hover[1]
+            k = self.hover[1]
+            if k[0] in ("stats_death_map", "stats_month"):
+                return None
+            return k
         if self.hover and self.hover[0] == "row" and self.hover[1] < len(self.missing):
             mk = self.missing[self.hover[1]]
             return None if mk[0] == "stats" else mk
         return self.selected
 
+    def _wiki_url_for(self, key):
+        if not key:
+            return None
+        if key[0] == "pillar":
+            flag = PILLARS[key[1]][2][key[2]][0]
+            url, _conf = wiki_source(flag)
+            return url
+        if key[0] in ("perks", "spells", "enemies"):
+            return self.cat.wiki_url(self.item_of(key))
+        if key[0] == "stats_perk" and self.cat is not None:
+            it = self.cat.perk_by_id(key[1])
+            return self.cat.wiki_url(it) if it else None
+        return None
+
+    def open_focused_wiki(self):
+        url = self._wiki_url_for(self._focus_key())
+        if url:
+            webbrowser.open(url)
+            self._flash_tip("Opened Noita Wiki")
+
     def draw_panel(self):
         px, py, pw, ph = self.panel_rect()
         f = self.a.font
-        img = R.panel(self.a, pw, ph)
+        img = R.panel(self.a, pw, ph, theme=self._wizard_theme)
         self._panel_img = img.copy()          # clean background, used under the details layer
         d = ImageDraw.Draw(img)
         self.buttons, self.rows = {}, []
 
-        labels = [("save", "Save folder"), ("refresh", "Refresh"), ("poster", "Export poster")]
+        labels = [("save", "Save"), ("refresh", "Refresh"), ("filter", "Filter"), ("poster", "Poster")]
         bx = 8
         for key, text in labels:
-            bw = f.width(text) + 12
-            hot = self.hover == ("btn", key)
+            bw = f.width(text) + 10
+            hot = self.hover == ("btn", key) or (key == "filter" and (self._search_visible or self._search_text or self._missing_only))
             frame = R.nine_slice(self.a.frame_hi if hot else self.a.frame, bw, BTN_H)
             img.alpha_composite(frame, (bx, 8))
-            f.draw(img, (bx + 6, 11), text, R.GOLD if hot else R.PALE)
+            f.draw(img, (bx + 5, 11), text, R.GOLD if hot else R.PALE)
             self.buttons[key] = (bx, 8, bw, BTN_H)
-            bx += bw + 4
+            bx += bw + 3
         y = 8 + BTN_H + 4
         save = self.ctx.save_dir() or "(none)"
         f.draw(img, (10, y), f.fit(save, pw - 20), R.DIM)
@@ -558,7 +923,10 @@ class CavernApp:
         d.line((8, y, pw - 8, y), fill=(148, 128, 100, 160))
         y += 6
 
-        f.draw(img, (10, y), f"{MISSING_TITLE[self.tab]} ({len(self.missing)})", R.GOLD)
+        title_txt = f"{MISSING_TITLE[self.tab]} ({len(self.missing)})"
+        if self._search_text or self._missing_only:
+            title_txt += " [filtered]"
+        f.draw(img, (10, y), f.fit(title_txt, pw - 70), R.GOLD)
         visible = max(1, (ph - y - 22) // ROW_H)
         self._visible_rows = visible
         self.scroll = max(0, min(self.scroll, len(self.missing) - visible))
@@ -568,7 +936,8 @@ class CavernApp:
         y += 14
         self._list_rect = (0, y - 2, pw, ph - y)
         if not self.missing:
-            f.draw(img, (10, y), "Nothing left - all complete!", R.GREEN)
+            empty_msg = "No matching entries." if (self._search_text or self._missing_only) else "Nothing left - all complete!"
+            f.draw(img, (10, y), empty_msg, R.DIM if (self._search_text or self._missing_only) else R.GREEN)
         for n in range(self.scroll, min(len(self.missing), self.scroll + visible)):
             mk = self.missing[n]
             if mk[0] == "pillar":
@@ -609,6 +978,10 @@ class CavernApp:
             try:
                 if key and key[0] == "pillar":
                     self._draw_piece_info(img, key[1:], 0, 0, w)
+                elif key and key[0] == "stats_wand":
+                    self._draw_wand_info(img, key[1], key[2], 0, 0, w, h)
+                elif key and key[0] == "stats_perk":
+                    self._draw_run_perk_info(img, key[1], 0, 0, w, h)
                 elif key:
                     self._draw_item_info(img, key, 0, 0, w, h)
                 elif self.tab == "pillars":
@@ -646,6 +1019,66 @@ class CavernApp:
             self._sel = None            # a different entry: drop any text selection
         self._info_shown = ck
 
+    def _draw_wand_info(self, img, source, idx, x, y, w, h):
+        """Detailed wand breakdown when hovering/clicking a wand on the Stats tab."""
+        f = self.a.font
+        sd = self.statsdata
+        if not sd:
+            return
+        wlist = sd.current["wands"] if (source == "current" and sd.current) else sd.bones
+        if idx >= len(wlist):
+            return
+        wand = wlist[idx]
+        path, name, spells = wand[0], wand[1], wand[2]
+        stats = wand[3] if len(wand) > 3 else {}
+        import stats_view
+        spr = stats_view._wand_sprite(self.cat, path)
+        if spr is not None:
+            big = spr.resize((spr.width * 2, spr.height * 2), Image.NEAREST)
+            img.alpha_composite(big, (x, y))
+            tx = x + big.width + 8
+        else:
+            tx = x
+        f.draw(img, (tx, y), f.fit(name, w - (tx - x)), R.GOLD)
+        f.draw(img, (tx, y + 11), "Current run wand" if source == "current" else "Wand ghost's wand", R.DIM)
+        y += max(26, (spr.height * 2 + 6) if spr else 26)
+        for ln in X.format_wand_stats(stats):
+            lbl, _, val = ln.partition(":")
+            end = f.draw(img, (x, y), lbl + ":", R.GOLD)
+            f.draw(img, (end, y), val, R.PALE)
+            y += 10
+        always = stats.get("always_cast", [])
+        if always and y < h - 22:
+            y += 4
+            f.draw(img, (x, y), f"Always cast ({len(always)}):", R.GOLD)
+            y += 11
+            names = [self.cat.spell_by_id(sid).name if self.cat.spell_by_id(sid) else sid for sid in always]
+            for ln in f.wrap(", ".join(names), w)[:3]:
+                f.draw(img, (x, y), ln, R.GREEN)
+                y += 10
+        if y < h - 22:
+            y += 4
+            f.draw(img, (x, y), f"Spells ({len(spells)}):", R.GOLD)
+            y += 11
+            if not spells:
+                f.draw(img, (x, y), "(empty)", R.DIM)
+            else:
+                names = [self.cat.spell_by_id(sid).name if self.cat.spell_by_id(sid) else sid for sid in spells]
+                max_ln = max(1, (h - y - 4) // 10)
+                for ln in f.wrap(", ".join(names), w)[:max_ln]:
+                    f.draw(img, (x, y), ln, R.PALE)
+                    y += 10
+
+    def _draw_run_perk_info(self, img, pid, x, y, w, h):
+        """Show details for a perk hovered/clicked inside the Current Run card."""
+        for idx, it in enumerate(self.cat.perks):
+            if it.key == pid:
+                self._draw_item_info(img, ("perks", idx), x, y, w, h)
+                cnt = (self.statsdata.current or {}).get("perk_counts", {}).get(pid, 1) if self.statsdata else 1
+                if cnt > 1:
+                    self.a.font.draw(img, (x + w - 42, y + 2), f"x{cnt} run", R.GOLD)
+                return
+
     def _draw_piece_info(self, img, piece, x, y, w):
         pi, i = piece
         pname, color, pieces = PILLARS[pi]
@@ -669,12 +1102,11 @@ class CavernApp:
             f.draw(img, (x, y), ln, R.PALE)
             y += 10
         y += 6
-        from pillar_data import wiki_source
         from urllib.parse import unquote
         url, conf = wiki_source(flag)
         if url:
             page = unquote(url.rsplit("/", 1)[-1]).replace("_", " ")
-            note = f"Source: wiki - {page}" + (" (details partly unclear)" if conf != "high" else "")
+            note = f"Wiki (W): {page}" + (" (details partly unclear)" if conf != "high" else "")
             for ln in f.wrap(note, w)[:2]:
                 f.draw(img, (x, y), ln, R.DIM)
                 y += 10
@@ -742,7 +1174,7 @@ class CavernApp:
                 f.draw(img, (x, y), ln, R.PALE)
             y += 10
         y += 4
-        f.draw(img, (x, y), f.fit(foot, w), R.DIM)
+        f.draw(img, (x, y), f.fit(foot + "  (W: wiki)", w), R.DIM)
 
     def _draw_damage_row(self, img, x, y, w, dtype, v):
         """One line of the damage list: game icon, damage type, multiplier and what it means."""
@@ -822,11 +1254,13 @@ class CavernApp:
     def _draw_stats_summary(self, img, x, y, w, h):
         f = self.a.font
         f.draw(img, (x, y), "Your runs", R.GOLD)
+        hint = "hover map/bars/wands"
+        f.draw(img, (x + w - f.width(hint), y), hint, R.DIM)
         y += 14
         sd = getattr(self, "statsdata", None)
         if not sd:
             return
-        for label, value in sd.lines()[: (h - 20) // 11]:
+        for label, value in sd.lines(self.cat)[: (h - 20) // 11]:
             f.draw(img, (x, y), f.fit(label, w - f.width(value) - 8), R.DIM)
             f.draw(img, (x + w - f.width(value), y), value, R.PALE)
             y += 11
@@ -868,7 +1302,7 @@ class CavernApp:
             x, y, w, h = self.tabs[self.hover[1]]
             ox, oy = self.tabs_origin
             rect = (ox + x * u, oy + y * u, ox + (x + w) * u, oy + (y + h) * u)
-        elif hk and hk in self.boxes and hk != self.selected:
+        elif hk and hk in self.boxes and hk != self.selected and hk[0] != "stats_death_map":
             rect = self._box_rect(hk)
         if rect:
             self.canvas.coords(self.hl_item, *rect)
@@ -901,25 +1335,30 @@ class CavernApp:
     # ------------------------------------------------------------ input
     def _hit(self, ev):
         X, Y = self.canvas.canvasx(ev.x), self.canvas.canvasy(ev.y)
-        inside = lambda p, b: b[0] <= p[0] < b[0] + b[2] and b[1] <= p[1] < b[1] + b[3]
         u = self.ui
-        pp = ((X - self.panel_origin[0]) / u, (Y - self.panel_origin[1]) / u)
-        for key, b in self.buttons.items():
-            if inside(pp, b):
-                return ("btn", key)
-        for n, b in self.rows:
-            if inside(pp, b):
-                return ("row", n)
+        if X >= self.panel_origin[0]:
+            pp = ((X - self.panel_origin[0]) / u, (Y - self.panel_origin[1]) / u)
+            for key, b in self.buttons.items():
+                if b[0] <= pp[0] < b[0] + b[2] and b[1] <= pp[1] < b[1] + b[3]:
+                    return ("btn", key)
+            for n, b in self.rows:
+                if b[0] <= pp[0] < b[0] + b[2] and b[1] <= pp[1] < b[1] + b[3]:
+                    return ("row", n)
+            return None
         tp = ((X - self.tabs_origin[0]) / u, (Y - self.tabs_origin[1]) / u)
         for key, b in self.tabs.items():
-            if inside(tp, b):
+            if b[0] <= tp[0] < b[0] + b[2] and b[1] <= tp[1] < b[1] + b[3]:
                 return ("tab", key)
-        for key, b in self.boxes.items():
-            if inside((X, Y), b):
-                return ("piece", key)
-        for name, b in self.sections.items():
-            if name != self.tab and inside((X, Y), b):
-                return ("section", name)
+        # Check which section contains (X, Y) first (O(5) instead of scanning all ~700 boxes)
+        for name, sb in self.sections.items():
+            if sb[0] <= X < sb[0] + sb[2] and sb[1] <= Y < sb[1] + sb[3]:
+                if name == self.tab or name != "stats":
+                    for key, b in self._section_boxes.get(name, ()):
+                        if b[0] <= X < b[0] + b[2] and b[1] <= Y < b[1] + b[3]:
+                            return ("piece", key)
+                if name != self.tab:
+                    return ("section", name)
+                return None
         return None
 
     def set_hover(self, h):
@@ -950,6 +1389,37 @@ class CavernApp:
         if first:
             self.root.after_idle(self._process_motion)
 
+    def _stats_tooltip(self, ev, key):
+        """Show live hover tooltip for the Stats death map or monthly bar chart."""
+        if key[0] == "stats_month":
+            _tag, mkey, n, dead, won = key
+            wr = (won / n * 100) if n else 0
+            text = f"{mkey}: {n} runs, {dead} deaths, {won} wins ({wr:.0f}%)"
+            self._show_tip(text, R.GOLD if won else R.PALE, ev)
+            self.canvas.configure(cursor="crosshair")
+            return True
+        if key[0] == "stats_death_map" and self.cat is not None and self.statsdata is not None:
+            bx, by, bw, bh = self.boxes[key]
+            X, Y = self.canvas.canvasx(ev.x), self.canvas.canvasy(ev.y)
+            base, grid = self.cat._world()
+            cx = int((X - bx) * base.width / max(1, bw))
+            cy = int((Y - by) * base.height / max(1, bh))
+            if 0 <= cy < len(grid) and 0 <= cx < len(grid[0]):
+                area = self.cat.area_name(grid[cy][cx])
+                info = self.statsdata.death_chunks.get((cx, cy))
+                if info:
+                    cnt, killers = info
+                    top_k = killers.most_common(1)[0][0] if killers else ""
+                    suffix = f" (top: {top_k})" if top_k else ""
+                    text = f"{area}: {cnt} death{'s' if cnt != 1 else ''}{suffix}"
+                    col = R.RED if cnt >= 3 else R.GOLD
+                else:
+                    text, col = f"{area}: 0 deaths", R.DIM
+                self._show_tip(text, col, ev)
+                self.canvas.configure(cursor="crosshair")
+                return True
+        return False
+
     def _process_motion(self):
         pos, self._motion_pending = self._motion_pending, None
         if pos is None:
@@ -960,13 +1430,18 @@ class CavernApp:
         ev = _Ev()
         ev.x, ev.y = pos
         h = self._hit(ev)
+        if h and h[0] == "piece" and h[1][0] in ("stats_death_map", "stats_month"):
+            self.set_hover(h)
+            self._stats_tooltip(ev, h[1])
+            return
         if self.hover and self.hover[0] == "piece":
             key = self.hover[1]
-            name = "pillars" if key[0] == "pillar" else key[0]
-            sec = self.sections.get(name) if (h is None or h == ("section", name)) else None
-            X, Y = self.canvas.canvasx(ev.x), self.canvas.canvasy(ev.y)
-            if sec and sec[0] <= X < sec[0] + sec[2] and sec[1] <= Y < sec[1] + sec[3]:
-                return      # in a gap between icons: keep the current hover, no flicker
+            if key[0] not in ("stats_death_map", "stats_month", "stats_wand", "stats_perk"):
+                name = "pillars" if key[0] == "pillar" else key[0]
+                sec = self.sections.get(name) if (h is None or h == ("section", name)) else None
+                X, Y = self.canvas.canvasx(ev.x), self.canvas.canvasy(ev.y)
+                if sec and sec[0] <= X < sec[0] + sec[2] and sec[1] <= Y < sec[1] + sec[3]:
+                    return      # in a gap between icons: keep the current hover, no flicker
         in_info = self._info_local(ev)
         if h is None and in_info is not None:
             # over the details panel: keep showing the same entry, and explain the map under the cursor
@@ -1018,6 +1493,9 @@ class CavernApp:
         self._show_tip(text, col, ev)
 
     def _show_tip(self, text, col, ev):
+        if self._flash_job is not None:
+            self.root.after_cancel(self._flash_job)
+            self._flash_job = None
         f = self.a.font
         key = (text, col, self.ui)
         photo = self._tip_cache.get(key)
@@ -1043,6 +1521,9 @@ class CavernApp:
         self._tip_photo = photo
 
     def _hide_tip(self):
+        if self._flash_job is not None:
+            self.root.after_cancel(self._flash_job)
+            self._flash_job = None
         self.canvas.itemconfigure(self.tip_item, state="hidden")
 
     def switch_tab(self, tab, select=None):
@@ -1052,6 +1533,7 @@ class CavernApp:
             self.scroll = 0
             self._compute_missing()
             self.draw_static()
+            self._place_search_bar()
         self.selected = select
         self.draw_panel()
 
@@ -1073,14 +1555,23 @@ class CavernApp:
             self.switch_tab(h[1])
             return
         elif h[0] == "btn":
+            if h[1] == "filter":
+                if self._search_visible:
+                    self.close_search()
+                else:
+                    self.open_search()
+                self.draw_panel()
+                return
+            if h[1] == "poster":
+                self.export_poster()
+                self.draw_panel()
+                return
             self.message = ""
             if h[1] == "save":
                 self.ctx.choose_save()
             elif h[1] == "refresh":
                 self.ctx.refresh_from_disk()
                 self.message = "Refreshed from save."
-            elif h[1] == "poster":
-                self.export_poster()
             self.reload()
             return
         elif h[0] == "row":
@@ -1089,6 +1580,12 @@ class CavernApp:
             self.selected = self.missing[h[1]]
         else:
             key = h[1]
+            if key[0] in ("stats_death_map", "stats_month"):
+                return
+            if key[0] in ("stats_wand", "stats_perk"):
+                self.selected = None if self.selected == key else key
+                self.draw_panel()
+                return
             section = "pillars" if key[0] == "pillar" else key[0]
             if section != self.tab:        # clicking inside a preview expands it
                 self.switch_tab(section, select=key)
@@ -1129,6 +1626,14 @@ class CavernApp:
             return None
         a, b = sorted(self._sel)
         return None if a == b else (a, b)
+
+    def _schedule_selection(self):
+        if self._sel_job is None:
+            self._sel_job = self.root.after_idle(self._flush_selection)
+
+    def _flush_selection(self):
+        self._sel_job = None
+        self._render_selection()
 
     def _render_selection(self):
         """Redraw the details layer with the selected text tinted."""
@@ -1191,6 +1696,11 @@ class CavernApp:
             self.root.clipboard_append(text)
             self._flash_tip("Copied to clipboard")
 
+    def _copy_text(self, text, label="Copied to clipboard"):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self._flash_tip(label)
+
     def _flash_tip(self, text):
         """Brief confirmation next to the mouse pointer."""
         px, py = self.root.winfo_pointerxy()
@@ -1200,7 +1710,7 @@ class CavernApp:
         ev = _P()
         ev.x, ev.y = px - self.canvas.winfo_rootx(), py - self.canvas.winfo_rooty()
         self._show_tip(text, R.GREEN, ev)
-        self.root.after(1200, self._hide_tip)
+        self._flash_job = self.root.after(1200, self._hide_tip)
 
     def select_all(self):
         runs = self._runs()
@@ -1222,7 +1732,7 @@ class CavernApp:
         pos = self._text_pos(local)
         if pos and self._sel and pos != self._sel[1]:
             self._sel[1] = pos
-            self._render_selection()
+            self._schedule_selection()
 
     def on_double(self, ev):
         """Double-click selects a whole line of the details."""
@@ -1243,53 +1753,88 @@ class CavernApp:
                          state="normal" if self._sel_range() else "disabled")
         menu.add_command(label="Copy all details", command=lambda: self.copy_selection(everything=True))
         menu.add_command(label="Select all", command=self.select_all)
+        url = self._wiki_url_for(self._focus_key())
+        if url:
+            menu.add_separator()
+            menu.add_command(label="Open on Noita Wiki", command=lambda u=url: webbrowser.open(u))
+        seed = (self.statsdata.current or {}).get("seed") if self.statsdata else ""
+        if seed and self.tab == "stats":
+            menu.add_separator()
+            menu.add_command(label=f"Copy run seed ({seed})",
+                             command=lambda s=seed: self._copy_text(s, f"Copied seed {s}"))
+            menu.add_command(label="Open seed in Noitool",
+                             command=lambda s=seed: webbrowser.open(f"https://www.noitool.com/info?seed={s}"))
         try:
             menu.tk_popup(ev.x_root, ev.y_root)
         finally:
             menu.grab_release()
 
+    def _scroll_missing(self, delta_rows, ev=None):
+        limit = max(0, len(self.missing) - getattr(self, "_visible_rows", 5))
+        self.scroll = max(0, min(limit, self.scroll + delta_rows))
+        if ev is not None:
+            self.hover = self._hit(ev)
+        self.draw_panel()
+
     def on_wheel(self, ev):
         step = -1 if ev.delta > 0 else 1
-        limit = max(0, len(self.missing) - getattr(self, "_visible_rows", 5))
-        self.scroll = max(0, min(limit, self.scroll + step * 3))
-        self.hover = self._hit(ev)
-        self.draw_panel()
+        self._scroll_missing(step * 3, ev)
 
     # ------------------------------------------------------------ poster
     def render_poster_image(self, opts):
-        """The poster at 1x (game pixels) for the given dialog options."""
+        """The poster at 1x (game pixels) for the given dialog options (thread-safe)."""
         import poster_extras as PX
         save = self.ctx.save_dir() or ""
         rows = save_stats.stat_lines(self.stats, self.unlocked, R.TOTAL) if opts["stats"] else None
-        R.set_theme(self.a, "cave")
-        try:
-            theme = opts["theme"]
-            if opts["style"] == "scene":
-                import scene
+        th = self._cave_theme
+        theme = opts["theme"]
+        if opts["style"] == "stats" and self.cat is not None and self.statsdata is not None:
+            import stats_view
+            board = stats_view.render(self.a, self.cat, self.statsdata, max_w=840, theme=th)
+            pad = 24
+            bg, light_col = PX.backdrop(self.a, theme, board.width + 2 * pad, board.height + 2 * pad)
+            bg = R.add_lights(bg, [(bg.width // 2, bg.height // 2, max(300, bg.width // 2), light_col, 0.4)])
+            bg.alpha_composite(board, (pad, pad))
+            img = bg
+        elif opts["style"] == "scene":
+            import scene
+            with self._scene_lock:
                 if self._scene_assets is None:
                     self._scene_assets = scene.SceneAssets(self.a)
-                img = scene.render_scene(self.a, self._scene_assets, self.flags, save or None,
-                                         opts["time"], ghosts=opts["ghosts"], stat_rows=rows,
-                                         stats=self.stats, scale=1)
-            else:
-                img = R.render_poster(self.a, self.flags, rows or [],
-                                      os.path.basename(save.rstrip("\\/")),
-                                      scale=1, stats=self.stats if rows else None,
-                                      backdrop=lambda w, h: PX.backdrop(self.a, theme, w, h))
-            if opts["panels"] and self.cat is not None:
-                panels = PX.render_panels(self.a, self.cat, self.progress, opts["panels"],
-                                          opts["badges"], img.height, theme)
-                img = PX.attach(img, panels)
-            return img
-        finally:
-            R.set_theme(self.a, "wizard")
+                sa = self._scene_assets
+            img = scene.render_scene(self.a, sa, self.flags, save or None,
+                                     opts["time"], ghosts=opts["ghosts"], stat_rows=rows,
+                                     stats=self.stats, scale=1, art=self.art, theme=th)
+        else:
+            img = R.render_poster(self.a, self.flags, rows or [],
+                                  os.path.basename(save.rstrip("\\/")),
+                                  scale=1, stats=self.stats if rows else None,
+                                  backdrop=lambda w, h: PX.backdrop(self.a, theme, w, h),
+                                  art=self.art, theme=th)
+        if opts["panels"] and self.cat is not None:
+            panels = PX.render_panels(self.a, self.cat, self.progress, opts["panels"],
+                                      opts["badges"], img.height, theme, theme_obj=th)
+            img = PX.attach(img, panels)
+        return img
 
     def export_poster(self):
         import poster_extras as PX
-        opts = PosterDialog(self.root, PX.theme_list(self.a), has_progress=self.cat is not None,
-                            preview=self.render_poster_image).result
+        cfg = getattr(self.ctx, "cfg", {})
+        dlg = PosterDialog(
+            self.root, PX.theme_list(self.a), has_progress=self.cat is not None,
+            has_stats=self.statsdata is not None, preview=self.render_poster_image,
+            initial=cfg.get("poster_opts"),
+        )
+        opts = dlg.result
         if not opts:
             return
+        # remember chosen poster options
+        if isinstance(cfg, dict):
+            saved = dict(opts)
+            saved["panels"] = sorted(opts["panels"])
+            cfg["poster_opts"] = saved
+            if hasattr(self.ctx, "save_cfg"):
+                self.ctx.save_cfg()
         path = filedialog.asksaveasfilename(
             parent=self.root, title="Save achievement poster",
             defaultextension=".png", filetypes=[("PNG image", "*.png")],
@@ -1299,7 +1844,8 @@ class CavernApp:
         self.root.config(cursor="watch")
         self.root.update()
         try:
-            img = self.render_poster_image(opts)
+            # reuse the already-rendered 1x preview image if options match
+            img = dlg.cached_image if dlg.cached_image is not None else self.render_poster_image(opts)
             img = img.resize((img.width * opts["scale"], img.height * opts["scale"]), Image.NEAREST)
             img.convert("RGB").save(path, dpi=(300, 300))
             self.message = f"Poster saved ({img.width}x{img.height}): {os.path.basename(path)}"
@@ -1310,15 +1856,20 @@ class CavernApp:
 
 
 class PosterDialog:
-    """Small options dialog for the poster export."""
+    """Small options dialog for the poster export, with background live preview."""
 
     PREVIEW_W, PREVIEW_H = 520, 560
 
-    def __init__(self, parent, themes=(("cave", "Classic cave"),), has_progress=True, preview=None):
+    def __init__(self, parent, themes=(("cave", "Classic cave"),), has_progress=True,
+                 has_stats=False, preview=None, initial=None):
         self.result = None
+        self.cached_image = None
+        self._cached_key = None
+        self._render_seq = 0
         self.themes = list(themes)
         self._preview_fn = preview
         self._preview_job = None
+        init = initial or {}
         top = self.top = tk.Toplevel(parent)
         top.title("Export poster")
         top.configure(bg="#120c18", padx=16, pady=12)
@@ -1327,20 +1878,29 @@ class PosterDialog:
         lab = dict(bg="#120c18", fg="#c9a0ff", font=("Segoe UI", 10, "bold"), anchor="w")
         opt = dict(bg="#120c18", fg="#dcd6c8", selectcolor="#3a2a4e", activebackground="#120c18",
                    activeforeground="#c9a0ff", font=("Segoe UI", 10), anchor="w")
-        self.style = tk.StringVar(value="scene")
-        self.time = tk.StringVar(value="Sunset")
-        self.ghosts = tk.BooleanVar(value=False)
-        self.stats = tk.BooleanVar(value=True)
-        self.scale = tk.IntVar(value=4)
-        self.theme = tk.StringVar(value=self.themes[0][1])
-        self.show = {k: tk.BooleanVar(value=False) for k in ("perks", "spells", "enemies")}
-        self.badges = tk.BooleanVar(value=True)
+        init_style = init.get("style", "scene")
+        if init_style == "stats" and not has_stats:
+            init_style = "scene"
+        self.style = tk.StringVar(value=init_style)
+        self.time = tk.StringVar(value=init.get("time", "Sunset"))
+        self.ghosts = tk.BooleanVar(value=bool(init.get("ghosts", False)))
+        self.stats = tk.BooleanVar(value=bool(init.get("stats", True)))
+        self.scale = tk.IntVar(value=int(init.get("scale", 4)))
+        init_theme_key = init.get("theme", self.themes[0][0])
+        init_theme_label = next((lb for k, lb in self.themes if k == init_theme_key), self.themes[0][1])
+        self.theme = tk.StringVar(value=init_theme_label)
+        init_panels = set(init.get("panels", ()))
+        self.show = {k: tk.BooleanVar(value=(k in init_panels)) for k in ("perks", "spells", "enemies")}
+        self.badges = tk.BooleanVar(value=bool(init.get("badges", True)))
         r = 0
         tk.Label(top, text="Style", **lab).grid(row=r, column=0, sticky="w"); r += 1
         tk.Radiobutton(top, text="In-game scene: the pillars on the Giant Tree, with your character",
                        variable=self.style, value="scene", **opt).grid(row=r, column=0, columnspan=4, sticky="w"); r += 1
         tk.Radiobutton(top, text="Cavern chart: every piece in its slot, missing ones as ghosts",
                        variable=self.style, value="chart", **opt).grid(row=r, column=0, columnspan=4, sticky="w"); r += 1
+        if has_stats:
+            tk.Radiobutton(top, text="Stats dashboard: runs, death map, orbs and current run",
+                           variable=self.style, value="stats", **opt).grid(row=r, column=0, columnspan=4, sticky="w"); r += 1
         tk.Label(top, text="Time of day (scene)", **lab).grid(row=r, column=0, sticky="w", pady=(8, 0)); r += 1
         for k, t in enumerate(("Day", "Sunset", "Night", "Dawn")):
             tk.Radiobutton(top, text=t, variable=self.time, value=t, **opt).grid(row=r, column=k, sticky="w")
@@ -1376,14 +1936,18 @@ class PosterDialog:
             self.pcanvas.pack()
             self.pinfo = tk.Label(pv, text="", bg="#120c18", fg="#8a7ca0", font=("Segoe UI", 9), anchor="w")
             self.pinfo.pack(anchor="w", fill="x")
-            for var in [self.style, self.time, self.ghosts, self.stats, self.scale, self.theme,
+            for var in [self.style, self.time, self.ghosts, self.stats, self.theme,
                         self.badges, *self.show.values()]:
                 var.trace_add("write", lambda *a: self._queue_preview())
+            # scale change only updates the final size label — no need to re-render!
+            self.scale.trace_add("write", lambda *a: self._update_size_label())
             top.after(50, self._update_preview)
         bf = tk.Frame(top, bg="#120c18")
         bf.grid(row=r, column=0, columnspan=4, sticky="e", pady=(12, 0))
         tk.Button(bf, text="Cancel", command=top.destroy, width=10).pack(side="right", padx=(6, 0))
-        tk.Button(bf, text="Export...", command=self._ok, width=10).pack(side="right")
+        tk.Button(bf, text="Export...", command=self._ok, width=10).pack(side="right", padx=(6, 0))
+        if preview is not None:
+            tk.Button(bf, text="Copy image", command=self._copy_clipboard, width=11).pack(side="right")
         top.bind("<Escape>", lambda e: top.destroy())
         top.grab_set()
         parent.wait_window(top)
@@ -1395,36 +1959,79 @@ class PosterDialog:
                 "stats": self.stats.get(), "scale": self.scale.get(), "theme": theme,
                 "panels": {k for k, v in self.show.items() if v.get()}, "badges": self.badges.get()}
 
+    @staticmethod
+    def _render_key(opts):
+        return (opts["style"], opts["time"], opts["ghosts"], opts["stats"], opts["theme"],
+                frozenset(opts["panels"]), opts["badges"])
+
+    def _update_size_label(self):
+        if self.cached_image is None or not hasattr(self, "pinfo"):
+            return
+        img = self.cached_image
+        s = self.scale.get()
+        self.pinfo.configure(text=f"Final size: {img.width * s} x {img.height * s} px "
+                                  f"({img.width * s / 300:.1f} x {img.height * s / 300:.1f} in at 300 dpi)")
+
     def _queue_preview(self):
         if self._preview_job is not None:
             self.top.after_cancel(self._preview_job)
         self.pinfo.configure(text="Updating preview...")
-        self._preview_job = self.top.after(250, self._update_preview)
+        self._preview_job = self.top.after(180, self._update_preview)
 
     def _update_preview(self):
-        """Render the poster with the current options and show it scaled to fit the preview box."""
-        from PIL import ImageTk
+        """Render the 1x poster on a background thread and show it scaled to fit the preview box."""
         self._preview_job = None
         opts = self._options()
-        try:
-            img = self._preview_fn(opts)
-        except Exception as e:   # show the problem instead of closing the dialog
-            self.pinfo.configure(text=f"Preview failed: {e}")
+        rkey = self._render_key(opts)
+        if rkey == self._cached_key and self.cached_image is not None:
+            self._update_size_label()
             return
-        k = min(self.PREVIEW_W / img.width, self.PREVIEW_H / img.height)
-        thumb = img.convert("RGB").resize((max(1, int(img.width * k)), max(1, int(img.height * k))),
-                                          Image.LANCZOS)
-        self._thumb = ImageTk.PhotoImage(thumb)
-        self.pcanvas.delete("all")
-        self.pcanvas.create_image(self.PREVIEW_W // 2, self.PREVIEW_H // 2, image=self._thumb)
-        s = opts["scale"]
-        self.pinfo.configure(text=f"Final size: {img.width * s} x {img.height * s} px "
-                                  f"({img.width * s / 300:.1f} x {img.height * s / 300:.1f} in at 300 dpi)")
+        self._render_seq += 1
+        seq = self._render_seq
+        done = []
+
+        def worker():
+            try:
+                img = self._preview_fn(opts)
+                k = min(self.PREVIEW_W / img.width, self.PREVIEW_H / img.height)
+                thumb = img.convert("RGB").resize(
+                    (max(1, int(img.width * k)), max(1, int(img.height * k))), Image.LANCZOS
+                )
+                done.append((img, thumb, None))
+            except Exception as e:
+                done.append((None, None, e))
+
+        def poll():
+            if seq != self._render_seq or not self.top.winfo_exists():
+                return
+            if not done:
+                self.top.after(20, poll)
+                return
+            img, thumb, err = done[0]
+            if err is not None:
+                self.pinfo.configure(text=f"Preview failed: {err}")
+                return
+            self.cached_image = img
+            self._cached_key = rkey
+            self._thumb = ImageTk.PhotoImage(thumb)
+            self.pcanvas.delete("all")
+            self.pcanvas.create_image(self.PREVIEW_W // 2, self.PREVIEW_H // 2, image=self._thumb)
+            self._update_size_label()
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.top.after(20, poll)
+
+    def _copy_clipboard(self):
+        opts = self._options()
+        img = self.cached_image if self._render_key(opts) == self._cached_key else self._preview_fn(opts)
+        scaled = img.resize((img.width * opts["scale"], img.height * opts["scale"]), Image.NEAREST)
+        ok, err = _copy_image_to_clipboard(scaled)
+        if hasattr(self, "pinfo"):
+            self.pinfo.configure(text="Copied poster to clipboard!" if ok else f"Copy failed: {err}")
 
     def _ok(self):
-        label = self.theme.get()
-        theme = next((k for k, lb in self.themes if lb == label), "cave")
-        self.result = {"style": self.style.get(), "time": self.time.get(), "ghosts": self.ghosts.get(),
-                       "stats": self.stats.get(), "scale": self.scale.get(), "theme": theme,
-                       "panels": {k for k, v in self.show.items() if v.get()}, "badges": self.badges.get()}
+        opts = self._options()
+        if self._render_key(opts) != self._cached_key:
+            self.cached_image = None
+        self.result = opts
         self.top.destroy()
