@@ -1,0 +1,114 @@
+name: Build & Publish Windows EXE
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt "pyinstaller>=6"
+
+      - name: Syntax check
+        shell: pwsh
+        run: |
+          python -c "import glob, py_compile; [py_compile.compile(f, doraise=True) for f in sorted(glob.glob('*.py'))]"
+
+      - name: Build single-file EXE
+        shell: pwsh
+        run: |
+          python -m PyInstaller `
+            --noconfirm `
+            --onefile `
+            --windowed `
+            --name NoitaHeartthrobTool `
+            --hidden-import cavern_app `
+            --hidden-import noita_assets `
+            --hidden-import pillar_data `
+            --hidden-import pillar_wiki `
+            --hidden-import poster_extras `
+            --hidden-import progress_data `
+            --hidden-import render `
+            --hidden-import save_cache `
+            --hidden-import save_extras `
+            --hidden-import save_stats `
+            --hidden-import scene `
+            --hidden-import spell_wiki `
+            --hidden-import stats_view `
+            noita_pillars.py
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash dist\NoitaHeartthrobTool.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  NoitaHeartthrobTool.exe" | Set-Content -Encoding ascii dist\SHA256SUMS.txt
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NoitaHeartthrobTool-windows
+          path: |
+            dist/NoitaHeartthrobTool.exe
+            dist/SHA256SUMS.txt
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $sha = "${{ github.sha }}".Substring(0, 7)
+          $notes = @(
+            "Pre-built single-file Windows executable for **Noita Heartthrob Tool** (commit ``$sha``).",
+            "",
+            "- Contains **no Noita game files** - all art, fonts, and game data are read from your local Noita install at runtime.",
+            "- Double-click ``NoitaHeartthrobTool.exe`` to run (if Windows SmartScreen warns about an unsigned app, click **More info -> Run anyway**).",
+            "- Verify integrity with ``SHA256SUMS.txt``."
+          ) -join "`n"
+
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $tag = "${{ github.ref_name }}"
+            $title = "Noita Heartthrob Tool $tag"
+          } else {
+            $tag = "latest"
+            $title = "Noita Heartthrob Tool (Latest)"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f latest "${{ github.sha }}"
+            git push -f origin latest
+          }
+
+          $ErrorActionPreference = "Continue"
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+
+          if ($exists) {
+            gh release upload $tag dist\NoitaHeartthrobTool.exe dist\SHA256SUMS.txt --clobber
+            gh release edit $tag --title $title --notes $notes --latest
+          } else {
+            gh release create $tag dist\NoitaHeartthrobTool.exe dist\SHA256SUMS.txt --title $title --notes $notes --latest
+          }

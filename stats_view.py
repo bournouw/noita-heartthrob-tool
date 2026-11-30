@@ -1,5 +1,5 @@
 """The Stats dashboard: one image (game pixels) of cards built from save_extras."""
-import io
+import re
 
 from PIL import Image, ImageDraw
 
@@ -13,13 +13,14 @@ W, H = 840, 640
 class StatsData:
     """Everything the dashboard needs, read once per reload."""
 
-    def __init__(self, cat, save_dir):
+    def __init__(self, cat, save_dir, snapshot=None):
         self.ok = bool(save_dir)
         t = lambda k: cat.t(k, k)
-        self.runs = X.runs(save_dir) if save_dir else []
+        self.runs = X.runs(save_dir, snapshot=snapshot) if save_dir else []
         self.s = X.summary(self.runs, t)
         self.deaths = X.death_points(self.runs)
-        self.killers, self.causes = X.creature_records(save_dir, t) if save_dir else ([], [])
+        self.death_chunks = X.death_chunk_details(self.runs)
+        self.killers, self.causes = X.creature_records(save_dir, t, snapshot=snapshot) if save_dir else ([], [])
         self.orbs_main, self.orbs_par = X.orbs(save_dir) if save_dir else (set(), {})
         self.bones = X.bones(save_dir) if save_dir else []
         self.current = X.current_run(save_dir) if save_dir else None
@@ -35,7 +36,7 @@ class StatsData:
                     names[key] = cat.tr[key][:1].upper() + cat.tr[key][1:]
         self.never = sorted({n for k, n in names.items() if k not in visited})
 
-    def lines(self):
+    def lines(self, cat=None):
         """Headline rows for the side panel."""
         s = self.s
         rows = [("Runs recorded", f"{s['runs']:,}"), ("Wins", f"{s['wins']:,}"),
@@ -51,14 +52,31 @@ class StatsData:
                  ("Teleports", f"{s['teleports']:,}"), ("HP healed", f"{int(s['healed'] * 25):,}"),
                  ("Wand ghosts' wands", f"{len(self.bones)}"),
                  ("Orbs (main world)", f"{len(self.orbs_main)}/11")]
+        cr = self.current
+        if cr:
+            if cr.get("seed"):
+                rows.append(("Current seed", cr["seed"]))
+            if cr.get("ng_plus"):
+                rows.append(("New Game+", f"NG+{cr['ng_plus']}"))
+            if cr.get("gods_enraged"):
+                rows.append(("Gods", "Enraged"))
+            if cr.get("halo"):
+                rows.append(("Halo score", f"{cr['halo']:+d} (need +/-3)"))
+            for label, lvl, target, _missing in cr.get("transformations", []):
+                rows.append((f"{label} form", f"{lvl}/{target}" + (" (done)" if lvl >= target else "")))
+            if cr.get("shifts"):
+                rows.append(("Fungal shifts", f"{len(cr['shifts'])} active"))
+                if cat is not None:
+                    for frm, to in cr["shifts"][:5]:
+                        rows.append(("  Shift", f"{cat.material_name(frm)} -> {cat.material_name(to)}"))
         return rows
 
 
-def _card(img, assets, x, y, w, h, title):
-    frame = R.nine_slice(assets.frame, w, h)
+def _card(img, assets, x, y, w, h, title, th):
+    frame = R.nine_slice(th.frame, w, h)
     frame.putalpha(frame.getchannel("A").point(lambda a: 190 if 0 < a < 250 else a))
     img.alpha_composite(frame, (x, y))
-    assets.font.draw(img, (x + 7, y + 5), title, R.GOLD)
+    assets.font.draw(img, (x + 7, y + 5), title, th.gold)
     return x + 7, y + 18, w - 14, h - 24
 
 
@@ -72,7 +90,6 @@ def _wand_sprite(cat, path):
         img = None
         try:
             if path.endswith(".xml"):
-                import re
                 xml = cat.wak.read(path).decode("utf-8", "replace")
                 fn = re.search(r'filename="([^"]+)"', xml)
                 img = cat.wak.image(fn.group(1)) if fn else None
@@ -90,19 +107,20 @@ def _wand_sprite(cat, path):
 
 
 def _spell_icon(cat, sid):
-    idx = cat.__dict__.setdefault("_spell_by_id", {s.key: s for s in cat.spells})
-    it = idx.get(sid)
+    it = cat.spell_by_id(sid)
     return cat.icon(it) if it else None
 
 
 def _draw_wand(img, cat, x, y, wand, max_w):
     """Wand sprite then its spells as small icons; returns the height used."""
-    path, _name, spells = wand
+    path, _name, spells = wand[0], wand[1], wand[2]
+    stats = wand[3] if len(wand) > 3 else {}
     spr = _wand_sprite(cat, path)
     if spr is not None:
         img.alpha_composite(spr, (x, y + max(0, (16 - spr.height) // 2)))
     sx = x + (spr.width + 4 if spr is not None else 0)
-    for sid in spells:
+    all_spells = list(stats.get("always_cast", ())) + list(spells)
+    for sid in all_spells:
         ic = _spell_icon(cat, sid)
         if ic is None:
             continue
@@ -142,17 +160,20 @@ def best_layout(box_w, box_h):
     return best[1]
 
 
-def render(assets, cat, data, max_w=840):
+def render_with_rects(assets, cat, data, max_w=840, theme=None):
+    """Render the Stats dashboard and return (image, interactive_rects)."""
+    th = theme if theme is not None else R._resolve_theme(assets)
     pos, W_, H_ = layout(max_w)
     img = Image.new("RGBA", (W_, H_))
+    rects = {}
     f = assets.font
     s = data.s
     d = ImageDraw.Draw(img)
 
     # --- victories
-    x, y, w, h = _card(img, assets, *pos[0], 270, 156, "Victories")
-    _big(assets, img, x, y + 2, f"{s['wins']} wins", R.GREEN if s["wins"] else R.PALE)
-    f.draw(img, (x + 110, y + 6), f"of {s['runs']:,} runs  ({s['win_rate']:.1f}%)", R.PALE)
+    x, y, w, h = _card(img, assets, *pos[0], 270, 156, "Victories", th)
+    _big(assets, img, x, y + 2, f"{s['wins']} wins", R.GREEN if s["wins"] else th.pale)
+    f.draw(img, (x + 110, y + 6), f"of {s['runs']:,} runs  ({s['win_rate']:.1f}%)", th.pale)
     rows = [("Fastest win", X.fmt_time(s["fastest_win"]) if s["fastest_win"] else "-"),
             ("First win", s["first_win"].strftime("%d %b %Y") if s["first_win"] else "-"),
             ("Latest win", s["last_win"].strftime("%d %b %Y") if s["last_win"] else "-"),
@@ -162,12 +183,12 @@ def render(assets, cat, data, max_w=840):
             ("Teleports, all runs", f"{s['teleports']:,}")]
     yy = y + 22
     for label, value in rows:
-        f.draw(img, (x, yy), label, R.DIM)
-        f.draw(img, (x + w - f.width(value), yy), value, R.PALE)
+        f.draw(img, (x, yy), label, th.dim)
+        f.draw(img, (x + w - f.width(value), yy), value, th.pale)
         yy += 11
 
     # --- runs over time (bars per month: runs, deaths, wins)
-    x, y, w, h = _card(img, assets, *pos[1], 562, 156, "Runs over time (per month)")
+    x, y, w, h = _card(img, assets, *pos[1], 562, 156, "Runs over time (per month)", th)
     months = list(data.s["months"].items())
     if months:
         months = months[-36:]
@@ -181,17 +202,18 @@ def render(assets, cat, data, max_w=840):
             d.rectangle((bx, y + ch - hh, bx + bw - 1, y + ch), fill=(110, 100, 130, 255))
             d.rectangle((bx, y + ch - hd, bx + bw - 1, y + ch), fill=(190, 80, 80, 255))
             if won:
-                d.rectangle((bx, y + ch - hh - 3, bx + bw - 1, y + ch - hh - 1), fill=R.GOLD + (255,))
+                d.rectangle((bx, y + ch - hh - 3, bx + bw - 1, y + ch - hh - 1), fill=th.gold + (255,))
             if i % max(1, len(months) // 6) == 0:
-                f.draw(img, (bx, y + ch + 3), key[2:].replace("-", "/"), R.DIM)
+                f.draw(img, (bx, y + ch + 3), key[2:].replace("-", "/"), th.dim)
+            rects[("stats_month", key, n, dead, won)] = (bx, y, bw + 1, ch + 12)
         f.draw(img, (x + w - 150, y - 13), "runs", (150, 140, 170))
         f.draw(img, (x + w - 118, y - 13), "deaths", (210, 110, 110))
-        f.draw(img, (x + w - 74, y - 13), "win (gold)", R.GOLD)
-        f.draw(img, (x + w - f.width(f"peak {top}") , y), f"peak {top}", R.DIM)
+        f.draw(img, (x + w - 74, y - 13), "win (gold)", th.gold)
+        f.draw(img, (x + w - f.width(f"peak {top}"), y), f"peak {top}", th.dim)
 
     # --- death map
-    x, y, w, h = _card(img, assets, *pos[2], 300, 236, "Where you died (main world)")
-    base, grid = cat._world()
+    x, y, w, h = _card(img, assets, *pos[2], 300, 236, "Where you died (main world)", th)
+    base, _grid = cat._world()
     k = 4
     counts = {}
     for cx, cy, par in data.deaths:
@@ -206,103 +228,124 @@ def render(assets, cat, data, max_w=840):
     big = m.resize((m.width * k, m.height * k), Image.NEAREST).convert("RGBA")
     mx = x + (w - big.width) // 2
     img.alpha_composite(big, (mx, y))
+    rects[("stats_death_map", k)] = (mx, y, big.width, big.height)
     par = sum(1 for p in data.deaths if p[2])
     f.draw(img, (x, y + big.height + 4),
-           f"{len(data.deaths) - par} deaths shown, {par} in parallel worlds", R.DIM)
+           f"{len(data.deaths) - par} deaths shown, {par} in parallel worlds", th.dim)
 
     # --- biomes reached
-    x, y, w, h = _card(img, assets, *pos[3], 260, 236, "Biomes reached (runs)")
+    x, y, w, h = _card(img, assets, *pos[3], 260, 236, "Biomes reached (runs)", th)
     top = data.s["biomes"][0][1] if data.s["biomes"] else 1
     yy = y
     for name, n in data.s["biomes"][:19]:
         name = name[:1].upper() + name[1:]
-        f.draw(img, (x, yy), f.fit(name, 120), R.PALE)
+        f.draw(img, (x, yy), f.fit(name, 120), th.pale)
         bx = x + 124
         bwid = int((w - 124 - 34) * n / top)
         d.rectangle((bx, yy + 3, bx + max(1, bwid), yy + 7), fill=(150, 110, 210, 255))
         v = f"{n}"
-        f.draw(img, (x + w - f.width(v), yy), v, R.DIM)
+        f.draw(img, (x + w - f.width(v), yy), v, th.dim)
         yy += 11
 
     # --- creature records
-    x, y, w, h = _card(img, assets, *pos[4], 264, 236, "Creature records")
-    f.draw(img, (x, y), "Most creatures killed (by them)", R.GOLD)
+    x, y, w, h = _card(img, assets, *pos[4], 264, 236, "Creature records", th)
+    f.draw(img, (x, y), "Most creatures killed (by them)", th.gold)
     yy = y + 12
     for key, n in data.killers[:6]:
-        f.draw(img, (x, yy), f.fit(cat.t("animal_" + key, key), w - 50), R.PALE)
+        f.draw(img, (x, yy), f.fit(cat.t("animal_" + key, key), w - 50), th.pale)
         v = f"{n:,}"
-        f.draw(img, (x + w - f.width(v), yy), v, R.DIM)
+        f.draw(img, (x + w - f.width(v), yy), v, th.dim)
         yy += 11
     yy += 6
-    f.draw(img, (x, yy), "What creatures die to", R.GOLD)
+    f.draw(img, (x, yy), "What creatures die to", th.gold)
     yy += 12
     for cause, n in data.causes[:5]:
-        f.draw(img, (x, yy), f.fit(cause.capitalize(), w - 60), R.PALE)
+        f.draw(img, (x, yy), f.fit(cause.capitalize(), w - 60), th.pale)
         v = f"{n:,}"
-        f.draw(img, (x + w - f.width(v), yy), v, R.DIM)
+        f.draw(img, (x + w - f.width(v), yy), v, th.dim)
         yy += 11
     if data.s["polymorph"]:
         yy += 6
-        f.draw(img, (x, yy), "Died while polymorphed into", R.GOLD)
+        f.draw(img, (x, yy), "Died while polymorphed into", th.gold)
         yy += 12
         for who, n in data.s["polymorph"][:3]:
-            f.draw(img, (x, yy), f.fit(who, w - 30), R.PALE)
-            f.draw(img, (x + w - f.width(f"{n}x"), yy), f"{n}x", R.DIM)
+            f.draw(img, (x, yy), f.fit(who, w - 30), th.pale)
+            f.draw(img, (x + w - f.width(f"{n}x"), yy), f"{n}x", th.dim)
             yy += 11
 
     # --- orbs
-    x, y, w, h = _card(img, assets, *pos[5], 186, 232, "Orbs of True Knowledge")
-    try:
-        orb = cat.wak.image("data/items_gfx/orb.png")
-    except KeyError:
-        orb = None
+    x, y, w, h = _card(img, assets, *pos[5], 186, 232, "Orbs of True Knowledge", th)
+    orb, orb_ghost = cat.orb_sprites()
     for i in range(11):
         ox, oy = x + (i % 4) * 42 + 6, y + (i // 4) * 30 + 2
         have = i in data.orbs_main
         if orb is not None:
-            o = orb if have else orb.convert("LA").convert("RGBA")
-            if not have:
-                o.putalpha(o.getchannel("A").point(lambda v: v * 35 // 100))
-            img.alpha_composite(o, (ox, oy))
-        f.draw(img, (ox + 18, oy + 4), str(i), R.PALE if have else R.DIM)
+            img.alpha_composite(orb if have else orb_ghost, (ox, oy))
+        f.draw(img, (ox + 18, oy + 4), str(i), th.pale if have else th.dim)
     yy = y + 96
-    f.draw(img, (x, yy), f"Main world: {len(data.orbs_main)}/11", R.GREEN if len(data.orbs_main) == 11 else R.PALE)
+    f.draw(img, (x, yy), f"Main world: {len(data.orbs_main)}/11", R.GREEN if len(data.orbs_main) == 11 else th.pale)
     yy += 12
     for world, n in sorted(data.orbs_par.items()):
-        f.draw(img, (x, yy), f"Parallel world {world}: {n} orbs", R.PALE)
+        f.draw(img, (x, yy), f"Parallel world {world}: {n} orbs", th.pale)
         yy += 11
     if data.current and data.current["orbs"]:
-        f.draw(img, (x, yy + 4), f"Held this run: {len(data.current['orbs'])}", R.DIM)
+        f.draw(img, (x, yy + 4), f"Held this run: {len(data.current['orbs'])}", th.dim)
 
     # --- wand graveyard
-    x, y, w, h = _card(img, assets, *pos[6], 360, 232, f"Wand ghosts' wands ({len(data.bones)})")
+    x, y, w, h = _card(img, assets, *pos[6], 360, 232, f"Wand ghosts' wands ({len(data.bones)})", th)
     per_col = (h - 12) // 18
     col_w = (w - 6) // 2
     shown = data.bones[:per_col * 2]
     for i, wand in enumerate(shown):
         cx = x + (i // per_col) * (col_w + 6)
-        _draw_wand(img, cat, cx, y + (i % per_col) * 18, wand, col_w)
+        cy = y + (i % per_col) * 18
+        _draw_wand(img, cat, cx, cy, wand, col_w)
+        rects[("stats_wand", "bones", i)] = (cx, cy, col_w, 17)
     if len(data.bones) > len(shown):
-        f.draw(img, (x, y + per_col * 18 + 1), f"and {len(data.bones) - len(shown)} more", R.DIM)
+        f.draw(img, (x, y + per_col * 18 + 1), f"and {len(data.bones) - len(shown)} more", th.dim)
 
     # --- current run
-    x, y, w, h = _card(img, assets, *pos[7], 278, 232, "Current run")
     cr = data.current
+    cr_title = "Current run"
+    if cr and cr.get("ng_plus"):
+        cr_title += f" (NG+{cr['ng_plus']})"
+    x, y, w, h = _card(img, assets, *pos[7], 278, 232, cr_title, th)
     if not cr:
-        f.draw(img, (x, y), "No run in progress.", R.DIM)
+        f.draw(img, (x, y), "No run in progress.", th.dim)
     else:
         f.draw(img, (x, y), f"HP {int(cr['hp']):,} / {int(cr['max_hp']):,}", R.GREEN)
-        f.draw(img, (x + 120, y), f"Gold {cr['gold']:,}", R.GOLD)
-        yy = y + 13
-        for wand in cr["wands"][:4]:
-            yy += _draw_wand(img, cat, x, yy, wand, w)
-        yy += 4
-        f.draw(img, (x, yy), f"Perks this run ({len(cr['perks'])})", R.GOLD)
-        yy += 12
-        pidx = {p.key: p for p in cat.perks}
+        f.draw(img, (x + 120, y), f"Gold {cr['gold']:,}", th.gold)
+        yy = y + 11
+        meta_parts = []
+        if cr.get("seed"):
+            meta_parts.append(f"Seed {cr['seed']}")
+        if cr.get("gods_enraged"):
+            meta_parts.append("Gods enraged!")
+        if meta_parts:
+            f.draw(img, (x, yy), f.fit("  |  ".join(meta_parts), w), R.RED if cr.get("gods_enraged") else th.dim)
+            yy += 11
+        for wi, wand in enumerate(cr["wands"][:4]):
+            wh = _draw_wand(img, cat, x, yy, wand, w)
+            rects[("stats_wand", "current", wi)] = (x, yy, w, wh - 1)
+            yy += wh
+        # Fungal shifts + Transformation/Halo compact summary line
+        badges = []
+        if cr.get("shifts"):
+            badges.append(f"Shifts: {len(cr['shifts'])}")
+        if cr.get("halo"):
+            badges.append(f"Halo: {cr['halo']:+d}")
+        for label, lvl, target, _m in cr.get("transformations", []):
+            badges.append(f"{label} {lvl}/{target}")
+        if badges and yy + 22 < y + h:
+            yy += 2
+            f.draw(img, (x, yy), f.fit("  |  ".join(badges), w), th.gold)
+            yy += 11
+        yy += 2
+        f.draw(img, (x, yy), f"Perks this run ({len(cr['perks'])})", th.gold)
+        yy += 11
         px0 = x
         for pid in cr["perks"]:
-            it = pidx.get(pid)
+            it = cat.perk_by_id(pid)
             ic = cat.icon(it) if it else None
             if ic is None:
                 continue
@@ -312,5 +355,10 @@ def render(assets, cat, data, max_w=840):
                 if yy > y + h - 16:
                     break
             img.alpha_composite(ic, (px0, yy))
+            rects[("stats_perk", pid)] = (px0, yy, 16, 16)
             px0 += 17
-    return img
+    return img, rects
+
+
+def render(assets, cat, data, max_w=840, theme=None):
+    return render_with_rects(assets, cat, data, max_w=max_w, theme=theme)[0]

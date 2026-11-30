@@ -6,14 +6,19 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 
 from pillar_data import PILLARS
-from noita_assets import load_assets
+from noita_assets import find_proton_save_dir, load_assets
 from cavern_app import CavernApp
+from save_cache import save_signature
 
 APP_NAME = "Noita Heartthrob Tool"
 TOTAL = sum(len(p[2]) for p in PILLARS)
-_APPDATA = os.environ.get("APPDATA", os.path.expanduser("~"))
-CONFIG_PATH = os.path.join(_APPDATA, "NoitaHeartthrobTool", "config.json")
-OLD_CONFIG_PATH = os.path.join(_APPDATA, "NoitaPillarTracker", "config.json")   # before the rename
+if os.name == "nt":
+    _CFG_BASE = os.environ.get("APPDATA", os.path.expanduser("~"))
+else:
+    _CFG_BASE = os.environ.get("XDG_CONFIG_HOME", os.path.join(os.path.expanduser("~"), ".config"))
+CONFIG_DIR = os.path.join(_CFG_BASE, "NoitaHeartthrobTool")
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+OLD_CONFIG_PATH = os.path.join(_CFG_BASE, "NoitaPillarTracker", "config.json")   # before the rename
 
 LOCKED_FILL = "#3a3a3a"
 LOCKED_TEXT = "#8a8a8a"
@@ -23,9 +28,12 @@ FG = "#e6e6e6"
 
 
 def default_save_dir():
-    base = os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")),
+    if os.name != "nt":
+        proton = find_proton_save_dir()
+        if proton:
+            return proton
+    return os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")),
                         "AppData", "LocalLow", "Nolla_Games_Noita", "save00")
-    return base
 
 
 def resolve_flags_dir(path):
@@ -43,7 +51,7 @@ def resolve_flags_dir(path):
 
 def read_flags(flags_dir):
     try:
-        return {f for f in os.listdir(flags_dir)}
+        return set(os.listdir(flags_dir))
     except OSError:
         return set()
 
@@ -134,7 +142,9 @@ class App(tk.Tk):
         vs.pack(side="right", fill="y")
         hs.pack(side="bottom", fill="x")
         self.canvas.pack(fill="both", expand=True)
-        self.canvas.bind("<MouseWheel>", lambda e: self.canvas.yview_scroll(int(-e.delta / 120), "units"))
+        self.canvas.bind("<MouseWheel>", lambda e: self.canvas.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+        self.canvas.bind("<Button-4>", lambda e: self.canvas.yview_scroll(-1, "units"))
+        self.canvas.bind("<Button-5>", lambda e: self.canvas.yview_scroll(1, "units"))
 
         # Right side: details + missing list
         right = tk.Frame(body, bg=PANEL, width=360)
@@ -324,12 +334,13 @@ class SaveContext:
         self.flags = read_flags(self._flags_dir) if self._flags_dir else set()
 
     def signature(self):
-        if not self._flags_dir:
-            return None
-        try:
-            return (os.stat(self._flags_dir).st_mtime_ns, len(os.listdir(self._flags_dir)))
-        except OSError:
-            return None
+        return save_signature(self.save_dir(), self._flags_dir)
+
+    def save_cfg(self):
+        save_config(self.cfg)
+
+    def cache_path(self):
+        return os.path.join(CONFIG_DIR, "session_cache.json")
 
     def get_flags(self):
         return self.flags
@@ -351,13 +362,11 @@ class SaveContext:
             self.set_path(d)
 
 
-def _set_window_icon(root, install):
+def _set_window_icon(root, assets):
     """Title-bar / taskbar icon: Haavoittajamestari (wizard_hearty) from the Noita install."""
     try:
         from PIL import Image, ImageTk
-        from noita_assets import Wak
-        wak = Wak(os.path.join(install, "data", "data.wak"))
-        ic = wak.image("data/ui_gfx/animal_icons/wizard_hearty.png")
+        ic = assets.wak.image("data/ui_gfx/animal_icons/wizard_hearty.png")
         ic = ic.crop(ic.getbbox())
         side = max(ic.size) + 2
         sq = Image.new("RGBA", (side, side))
@@ -390,11 +399,11 @@ def main():
         return
 
     root = tk.Tk()
-    _set_window_icon(root, assets.install)
+    _set_window_icon(root, assets)
     ctx = SaveContext(root, cfg, initial)
     try:
         from progress_data import Catalog
-        catalog = Catalog(assets.install)
+        catalog = Catalog(assets.install, wak=assets.wak, translations=assets.translations)
     except Exception:  # perks/spells/enemies tabs are optional; the pillars still work
         catalog = None
     view = CavernApp(root, assets, ctx, catalog)
@@ -404,11 +413,15 @@ def main():
         sig = ctx.signature()
         if sig != last[0]:
             last[0] = sig
-            ctx.refresh_from_disk()
-            view.message = "Save changed - pillars updated."
-            view.reload()
+            view.reload_async(message="Save changed - updated.")
         root.after(4000, poll)
 
+    def on_close():
+        view.persist_state()
+        assets.close()
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
     root.after(4000, poll)
     root.mainloop()
 

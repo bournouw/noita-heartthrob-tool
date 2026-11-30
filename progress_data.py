@@ -7,15 +7,15 @@
   as killed when the save's stats show at least one death of that creature.
 """
 import csv
-import glob
 import os
 import re
-import xml.etree.ElementTree as ET
 from collections import Counter
+from urllib.parse import quote, unquote
 
-from PIL import Image
+from PIL import Image, ImageEnhance
 
 from noita_assets import Wak
+from save_cache import SaveSnapshot
 
 SPELL_TYPES = [
     ("ACTION_TYPE_PROJECTILE", "Projectile", "projectile"),
@@ -114,6 +114,17 @@ def _lua_entries(text):
     return out
 
 
+def _parse_tiers(levels_s, probs_s):
+    if not levels_s or not probs_s:
+        return []
+    try:
+        levels = [int(v) for v in levels_s.split(",") if v.strip()]
+        probs = [float(v) for v in probs_s.split(",") if v.strip()]
+    except ValueError:
+        return []
+    return [(lv, p) for lv, p in zip(levels, probs) if p > 0]
+
+
 def _spawns(prob):
     """True if the spell can appear in normal wands / shops (any non-zero probability)."""
     if not prob:
@@ -122,6 +133,12 @@ def _spawns(prob):
         return any(float(v) > 0 for v in prob.split(",") if v.strip())
     except ValueError:
         return True
+
+
+def _make_ghost(img):
+    g = ImageEnhance.Brightness(img.convert("LA").convert("RGBA")).enhance(0.45)
+    g.putalpha(img.getchannel("A").point(lambda v: v * 55 // 100))
+    return g
 
 
 class Item:
@@ -133,16 +150,28 @@ class Item:
 
 
 class Catalog:
-    def __init__(self, install):
-        self.wak = Wak(os.path.join(install, "data", "data.wak"))
-        self.tr = self._translations(install)
+    def __init__(self, install, wak=None, translations=None):
+        self.wak = wak if wak is not None else Wak(os.path.join(install, "data", "data.wak"))
+        self._owns_wak = wak is None
+        self.tr = translations if translations is not None else self._translations(install)
         self._icons = {}
+        self._dim_bgs = {}
+        self._ghost_icons = {}
+        self._script_texts = {}
+        self._animal_paths = self._index_animal_paths()
         self.spells = self._spells()
         self.perks = self._perks()
         self.enemies = self._enemies()
+        self._spell_by_id = {s.key: s for s in self.spells}
+        self._perk_by_id = {p.key: p for p in self.perks}
         self.slot = self._img("data/ui_gfx/inventory/full_inventory_box.png")
         self.wand_biomes, self.enemy_biomes = self._biome_index()
         self._enemy_stats = {}
+        self._orb_sprites = None
+
+    def close(self):
+        if self._owns_wak:
+            self.wak.close()
 
     # -------------------------------------------------- loading
     @staticmethod
@@ -158,10 +187,28 @@ class Catalog:
             pass
         return tr
 
+    def _index_animal_paths(self):
+        paths = {}
+        prefix = "data/entities/animals/"
+        for p in self.wak.index:
+            if p.startswith(prefix) and p.endswith(".xml"):
+                stem = p.rsplit("/", 1)[-1][:-4]
+                # prefer direct data/entities/animals/<key>.xml over nested subdirectories
+                if stem not in paths or p == f"{prefix}{stem}.xml":
+                    paths[stem] = p
+        return paths
+
     def t(self, key, fallback=""):
         if not key:
             return fallback
         return self.tr.get(key.lstrip("$"), fallback or key.lstrip("$"))
+
+    def material_name(self, mat_id):
+        """Readable material name from common.csv (falling back to prettified ID)."""
+        name = self.tr.get("mat_" + mat_id, "")
+        if name:
+            return name
+        return mat_id.replace("_", " ").capitalize()
 
     def _img(self, path):
         if path not in self._icons:
@@ -179,13 +226,16 @@ class Catalog:
         items = []
         for e in entries:
             typ = e.get("type", "ACTION_TYPE_OTHER")
+            levels = e.get("spawn_level", "")
+            probs = e.get("spawn_probability", "")
             items.append(Item(kind="spell", key=e["id"], name=self.t(e.get("name"), e["id"]),
                               desc=self.t(e.get("description")), icon=e.get("sprite"), bg=bgs.get(typ),
                               group=label.get(typ, "Other"), flag="action_" + e["id"].lower(),
                               req_flag=e.get("spawn_requires_flag"),
-                              extra={"order": order.get(typ, 99), "natural": _spawns(e.get("spawn_probability")),
-                                     "type": typ, "levels": e.get("spawn_level", ""),
-                                     "probs": e.get("spawn_probability", ""), "mana": e.get("mana"),
+                              extra={"order": order.get(typ, 99), "natural": _spawns(probs),
+                                     "type": typ, "levels": levels, "probs": probs,
+                                     "tiers": _parse_tiers(levels, probs),
+                                     "mana": e.get("mana"),
                                      "uses": e.get("max_uses"), "price": e.get("price")}))
         # keep the game's own list order (gun_actions.lua), as the in-game progress menu lists spells;
         # the type is still shown per spell, but the grid isn't split by type
@@ -225,7 +275,7 @@ class Catalog:
     def _biome_index(self):
         """From the biome scripts: wand levels each biome spawns, and which creatures it spawns."""
         wand_biomes, enemy_biomes = {}, {}
-        for path in list(self.wak.index):
+        for path in self.wak.index:
             if not (path.startswith("data/scripts/biomes/") and path.endswith(".lua")) or path.count("/") != 3:
                 continue
             script = path.rsplit("/", 1)[1][:-4]
@@ -233,6 +283,7 @@ class Catalog:
                 text = _strip_lua_comments(self.wak.read(path).decode("utf-8", "replace"))
             except KeyError:
                 continue
+            self._script_texts[path] = text
             name = self.biome_name(script)
             if not name:
                 continue
@@ -278,16 +329,18 @@ class Catalog:
         return self._world_cache
 
     def _script_text(self, path):
-        cache = self.__dict__.setdefault("_script_texts", {})
-        if path not in cache:
+        if path not in self._script_texts:
             try:
-                cache[path] = _strip_lua_comments(self.wak.read(path).decode("utf-8", "replace"))
+                self._script_texts[path] = _strip_lua_comments(self.wak.read(path).decode("utf-8", "replace"))
             except KeyError:
-                cache[path] = ""
-        return cache[path]
+                self._script_texts[path] = ""
+        return self._script_texts[path]
 
     def _script_levels(self, path):
-        return {int(x) for x in re.findall(r"wand_(?:level|unshuffle)_0(\d)", self._script_text(path))}
+        cache = self.__dict__.setdefault("_script_levels_cache", {})
+        if path not in cache:
+            cache[path] = {int(x) for x in re.findall(r"wand_(?:level|unshuffle)_0(\d)", self._script_text(path))}
+        return cache[path]
 
     def _spawn_shares(self, path):
         """{creature: share of its biome's spawn-table weight} (highest across that biome's tables)."""
@@ -328,12 +381,10 @@ class Catalog:
 
     @staticmethod
     def _spell_tiers(item):
-        try:
-            levels = [int(v) for v in item.extra["levels"].split(",") if v.strip()]
-            probs = [float(v) for v in item.extra["probs"].split(",") if v.strip()]
-        except ValueError:
-            return []
-        return [(lv, p) for lv, p in zip(levels, probs) if p > 0]
+        tiers = item.extra.get("tiers")
+        if tiers is not None:
+            return tiers
+        return _parse_tiers(item.extra.get("levels", ""), item.extra.get("probs", ""))
 
     def heat_values(self, item):
         """{spawn script: likelihood} for a spell or creature across the main world's biomes."""
@@ -388,13 +439,7 @@ class Catalog:
 
     # -------------------------------------------------- enemy stats from entity files
     def _entity_path(self, key):
-        direct = f"data/entities/animals/{key}.xml"
-        if direct in self.wak.index:
-            return direct
-        for p in self.wak.index:
-            if p.startswith("data/entities/animals/") and p.endswith(f"/{key}.xml"):
-                return p
-        return None
+        return self._animal_paths.get(key)
 
     def _parse_damage(self, path, depth=0):
         """Merged DamageModelComponent attributes and damage multipliers, following <Base> files."""
@@ -453,41 +498,80 @@ class Catalog:
     def icon(self, item):
         return self._img(item.icon) if item.icon else None
 
+    def ghost_icon(self, item):
+        if not item.icon:
+            return None
+        g = self._ghost_icons.get(item.icon)
+        if g is None:
+            ic = self.icon(item)
+            if ic is None:
+                return None
+            g = self._ghost_icons[item.icon] = _make_ghost(ic)
+        return g
+
     def bg(self, item):
         return self._img(item.bg) if item.bg else self.slot
+
+    def bg_dim(self, item):
+        key = item.bg or "__slot__"
+        d = self._dim_bgs.get(key)
+        if d is None:
+            base = self.bg(item)
+            if base is None:
+                return None
+            d = self._dim_bgs[key] = ImageEnhance.Brightness(base).enhance(0.35)
+        return d
+
+    def spell_by_id(self, sid):
+        return self._spell_by_id.get(sid)
+
+    def perk_by_id(self, pid):
+        return self._perk_by_id.get(pid)
+
+    def orb_sprites(self):
+        """Cached (lit_orb, ghost_orb) images."""
+        if self._orb_sprites is None:
+            orb = self._img("data/items_gfx/orb.png")
+            if orb is not None:
+                ghost = orb.convert("LA").convert("RGBA")
+                ghost.putalpha(ghost.getchannel("A").point(lambda v: v * 35 // 100))
+                self._orb_sprites = (orb, ghost)
+            else:
+                self._orb_sprites = (None, None)
+        return self._orb_sprites
+
+    @staticmethod
+    def wiki_url(item):
+        """Noita Wiki URL for a spell, perk, or creature."""
+        if item.kind == "spell":
+            wiki = SPELL_OBTAIN.get(item.key)
+            if wiki and wiki[1]:
+                return wiki[1]
+        name = (item.name or item.key).strip()
+        if not name:
+            return None
+        slug = quote(name.replace(" ", "_"), safe="_()'-")
+        return f"https://noita.wiki.gg/wiki/{slug}"
 
 
 class Progress:
     """Unlock state for one save."""
 
-    def __init__(self, catalog, flags, save_dir):
+    def __init__(self, catalog, flags, save_dir, snapshot=None):
         self.c = catalog
         self.flags = flags
-        self.kills, self.deaths_by = self._enemy_stats(save_dir)
+        self.kills, self.deaths_by = self._enemy_stats(save_dir, snapshot)
 
     @staticmethod
-    def _enemy_stats(save_dir):
+    def _enemy_stats(save_dir, snapshot=None):
         kills, killed_player = Counter(), Counter()
-        if not save_dir:
+        if not save_dir and snapshot is None:
             return kills, killed_player
-        stats = os.path.join(save_dir, "stats")
-        for f in glob.glob(os.path.join(stats, "stats_*.xml")):
-            name = os.path.basename(f)[6:-4]
-            try:
-                r = ET.parse(f).getroot()
-            except (ET.ParseError, OSError):
-                continue
-            kills[name] = max(kills[name], int(float(r.get("deaths", "0") or 0)))
-            killed_player[name] += int(float(r.get("player_kills", "0") or 0))
-        session = Counter()
-        for f in glob.glob(os.path.join(stats, "sessions", "*_kills.xml")):
-            try:
-                km = ET.parse(f).getroot().find("kill_map")
-            except (ET.ParseError, OSError):
-                continue
-            for e in (km if km is not None else []):
-                session[e.get("key", "")] += int(float(e.get("value", "0") or 0))
-        for k, v in session.items():
+        snap = snapshot if snapshot is not None else SaveSnapshot(save_dir)
+        for name, info in snap.creature_stats.items():
+            kills[name] = max(kills[name], info["deaths"])
+            killed_player[name] += info["player_kills"]
+        for k, v in snap.session_kills.items():
             kills[k] = max(kills[k], v)
         return kills, killed_player
 
@@ -515,12 +599,7 @@ class Progress:
     def _spell_where(self, item):
         """Where a spell spawns, from its spawn tiers and the biome wand levels."""
         ex = item.extra
-        try:
-            levels = [int(v) for v in ex["levels"].split(",") if v.strip()]
-            probs = [float(v) for v in ex["probs"].split(",") if v.strip()]
-        except ValueError:
-            levels, probs = [], []
-        tiers = [(lv, p) for lv, p in zip(levels, probs) if p > 0]
+        tiers = self.c._spell_tiers(item)
         if not tiers:
             return ("Never appears in normal wands or shops; it comes from a specific place or event "
                     "(see the spell's wiki page).")
@@ -562,7 +641,7 @@ class Progress:
         return out
 
     def _enemy_text(self, item):
-        attrs, mult = self.c.enemy_info(item.key)
+        attrs, _mult = self.c.enemy_info(item.key)
         lines = []
         try:
             hp = float(attrs.get("hp", ""))
@@ -623,7 +702,6 @@ class Progress:
                 how += "\n\nWhere to find: " + wiki[0]
                 if ex["natural"]:
                     how += "\n\nAlso in normal spawns: " + self._spell_where(item)
-                from urllib.parse import unquote
                 page = unquote(wiki[1].rsplit("/", 1)[-1]).replace("_", " ") if wiki[1] else ""
                 foot = f"save flag: {item.flag}" + (f"  |  wiki: {page}" if page else "")
                 return ("Seen" if ok else "Not seen yet"), how, foot

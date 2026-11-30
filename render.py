@@ -3,10 +3,11 @@
 Everything is composed at 1x "game pixel" resolution with Pillow and scaled up
 with nearest-neighbour so it stays crisp.
 """
+from dataclasses import dataclass
 import random
 from datetime import date
 
-from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
 from pillar_data import END_CAPS, PILLARS, SPRITE_IDS
 
@@ -25,6 +26,48 @@ PALE = (220, 214, 200)
 DIM = (130, 124, 112)
 RED = (214, 110, 96)
 GREEN = (140, 210, 120)
+
+_CAVE_COLORS = (GOLD, PALE, DIM)
+_WIZARD_COLORS = ((205, 165, 255), (222, 214, 236), (138, 124, 160))
+
+
+@dataclass(frozen=True)
+class Theme:
+    """Immutable UI colour & frame bundle (safe to pass across worker threads)."""
+    gold: tuple
+    pale: tuple
+    dim: tuple
+    frame: Image.Image
+    frame_hi: Image.Image
+
+
+def _violet(img, dark, light):
+    rgb = ImageOps.colorize(img.convert("L"), dark, light).convert("RGBA")
+    rgb.putalpha(img.getchannel("A"))
+    return rgb
+
+
+def make_theme(assets, name):
+    """Return a cached immutable Theme ('cave' or 'wizard') without mutating global state."""
+    cache = assets.__dict__.setdefault("_themes", {})
+    if name not in cache:
+        base_frame = assets.__dict__.setdefault("_base_frame", assets.frame)
+        base_frame_hi = assets.__dict__.setdefault("_base_frame_hi", assets.frame_hi)
+        if name == "wizard":
+            cache[name] = Theme(
+                *_WIZARD_COLORS,
+                frame=_violet(base_frame, (10, 6, 16), (170, 140, 220)),
+                frame_hi=_violet(base_frame_hi, (14, 6, 24), (210, 150, 255)),
+            )
+        else:
+            cache[name] = Theme(*_CAVE_COLORS, frame=base_frame, frame_hi=base_frame_hi)
+    return cache[name]
+
+
+def _resolve_theme(assets, theme=None):
+    if theme is not None:
+        return theme
+    return Theme(GOLD, PALE, DIM, assets.frame, assets.frame_hi)
 
 
 def hex_rgb(h):
@@ -82,24 +125,50 @@ def jagged_mask(w, h, seed, top_edge, rough=10):
     return m
 
 
+def _radial_mask_small(sw, sh, small, cx, cy, r, strength):
+    g = Image.new("L", (sw, sh), 0)
+    d = ImageDraw.Draw(g)
+    steps = 24
+    cx_s, cy_s = cx / small, cy / small
+    for i in range(steps, 0, -1):
+        rr = r * i / steps / small
+        v = int(255 * strength * (1 - i / steps) ** 1.6)
+        d.ellipse((cx_s - rr, cy_s - rr * 0.8, cx_s + rr, cy_s + rr * 0.8), fill=v)
+    return g
+
+
 def radial_light(w, h, cx, cy, r, color, strength):
     """Warm additive light falloff, like torchlight in a cave."""
     small = 4
     sw, sh = max(1, w // small), max(1, h // small)
-    g = Image.new("L", (sw, sh), 0)
-    d = ImageDraw.Draw(g)
-    steps = 24
-    for i in range(steps, 0, -1):
-        rr = r * i / steps / small
-        v = int(255 * strength * (1 - i / steps) ** 1.6)
-        d.ellipse((cx / small - rr, cy / small - rr * 0.8, cx / small + rr, cy / small + rr * 0.8), fill=v)
+    g = _radial_mask_small(sw, sh, small, cx, cy, r, strength)
     g = g.resize((w, h), Image.BILINEAR).filter(ImageFilter.GaussianBlur(6))
-    col = Image.new("RGB", (w, h), color)
-    return Image.merge("RGBA", (*ImageChops.multiply(col, Image.merge("RGB", (g, g, g))).split(), g))
+    rgb = ImageOps.colorize(g, (0, 0, 0), color)
+    out = rgb.convert("RGBA")
+    out.putalpha(g)
+    return out
 
 
 def add_light(base, light):
     rgb = ImageChops.add(base.convert("RGB"), light.convert("RGB"))
+    out = rgb.convert("RGBA")
+    out.putalpha(base.getchannel("A"))
+    return out
+
+
+def add_lights(base, lights):
+    """Accumulate multiple (cx, cy, r, color, strength) lights in one low-res pass."""
+    if not lights:
+        return base
+    w, h = base.size
+    small = 4
+    sw, sh = max(1, w // small), max(1, h // small)
+    acc = Image.new("RGB", (sw, sh), (0, 0, 0))
+    for cx, cy, r, color, strength in lights:
+        g = _radial_mask_small(sw, sh, small, cx, cy, r, strength)
+        acc = ImageChops.add(acc, ImageOps.colorize(g, (0, 0, 0), color))
+    acc = acc.filter(ImageFilter.GaussianBlur(1.5)).resize((w, h), Image.BILINEAR)
+    rgb = ImageChops.add(base.convert("RGB"), acc)
     out = rgb.convert("RGBA")
     out.putalpha(base.getchannel("A"))
     return out
@@ -129,6 +198,9 @@ class PieceArt:
             g.putalpha(a)
             self.ghost[flag] = g
         self.part = ImageEnhance.Brightness(assets.part).enhance(1.6)
+        pg = self.part.copy()
+        pg.putalpha(pg.getchannel("A").point(lambda v: v * 30 // 100))
+        self.part_ghost = pg
         self.ends = [ImageEnhance.Brightness(e).enhance(1.9) for e in assets.ends]
 
 
@@ -158,19 +230,20 @@ def pillar_layout(x0, floor_y):
             yield pi, i, x, floor_y - (i + 1) * PIECE
 
 
-def draw_pillars(img, assets, art, flags, x0, floor_y, glow=True, col_gap=COL_GAP):
+def draw_pillars(img, assets, art, flags, x0, floor_y, glow=True, col_gap=COL_GAP, theme=None):
     """Draw the six pillars onto img. Returns {(pi, i): (x, y, w, h)} hit boxes."""
+    th = _resolve_theme(assets, theme)
     boxes = {}
-    glow_layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow_layer)
-    for pi, (name, color, pieces) in enumerate(PILLARS):
-        x = x0 + pi * (PIECE + col_gap)
-        rgb = hex_rgb(color)
-        for i, (flag, *_rest) in enumerate(pieces):
-            y = floor_y - (i + 1) * PIECE
-            if flag in flags:
-                gd.rectangle((x + 6, y + 6, x + PIECE - 6, y + PIECE - 6), fill=rgb + (120,))
     if glow:
+        glow_layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        gd = ImageDraw.Draw(glow_layer)
+        for pi, (_name, color, pieces) in enumerate(PILLARS):
+            x = x0 + pi * (PIECE + col_gap)
+            rgb = hex_rgb(color)
+            for i, (flag, *_rest) in enumerate(pieces):
+                y = floor_y - (i + 1) * PIECE
+                if flag in flags:
+                    gd.rectangle((x + 6, y + 6, x + PIECE - 6, y + PIECE - 6), fill=rgb + (120,))
         glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(10))
         img.alpha_composite(glow_layer)
 
@@ -182,9 +255,7 @@ def draw_pillars(img, assets, art, flags, x0, floor_y, glow=True, col_gap=COL_GA
             unlocked = flag in flags
             if not unlocked:
                 # faint empty pillar segment behind the ghost of the missing piece
-                seg = art.part.copy()
-                seg.putalpha(seg.getchannel("A").point(lambda v: v * 30 // 100))
-                img.alpha_composite(seg, (x, y))
+                img.alpha_composite(art.part_ghost, (x, y))
             img.alpha_composite(art.lit[flag] if unlocked else art.ghost[flag], (x, y))
             boxes[(pi, i)] = (x, y, PIECE, PIECE)
         top_y = floor_y - (len(pieces) + 1) * PIECE
@@ -197,26 +268,30 @@ def draw_pillars(img, assets, art, flags, x0, floor_y, glow=True, col_gap=COL_GA
             draw_text_center(f, img, x + PIECE // 2, ly + k * 10, ln, hex_rgb(color))
         count = f"{got}/{len(pieces)}"
         draw_text_center(f, img, x + PIECE // 2, ly + len(lines) * 10,
-                         count, GREEN if got == len(pieces) else PALE)
+                         count, GREEN if got == len(pieces) else th.pale)
     return boxes
 
 
-def draw_title(img, assets, cx, y, unlocked):
+def draw_title(img, assets, cx, y, unlocked, theme=None):
+    th = _resolve_theme(assets, theme)
     fb = assets.font_big
     title = "Pillars of Achievement"
-    draw_text_center(fb, img, cx, y, title, GOLD)
+    draw_text_center(fb, img, cx, y, title, th.gold)
     sub = f"{unlocked} / {TOTAL} pieces raised"
-    draw_text_center(assets.font, img, cx, y + 17, sub, PALE)
+    draw_text_center(assets.font, img, cx, y + 17, sub, th.pale)
 
 
-def panel(assets, w, h):
-    return nine_slice(assets.frame, w, h)
+def panel(assets, w, h, theme=None):
+    th = _resolve_theme(assets, theme)
+    return nine_slice(th.frame, w, h)
 
 
 # ---------------------------------------------------------------- poster
-def render_poster(assets, flags, stat_rows, save_label="", scale=4, stats=None, backdrop=None):
+def render_poster(assets, flags, stat_rows, save_label="", scale=4, stats=None,
+                  backdrop=None, art=None, theme=None):
     """Large shareable image: cavern with pillars plus a stats plaque."""
-    art = PieceArt(assets)
+    th = theme if theme is not None else make_theme(assets, "cave")
+    art = art if art is not None else PieceArt(assets)
     unlocked = sum(1 for _n, _c, ps in PILLARS for p in ps if p[0] in flags)
     plaque_w = 250
     margin = 36
@@ -228,38 +303,37 @@ def render_poster(assets, flags, stat_rows, save_label="", scale=4, stats=None, 
         img, light_col = draw_cavern(assets, art, w, h, seed=11), (255, 170, 90)
     floor_y = h - FLOOR_H - 4
     x0 = margin
-    light = radial_light(w, h, x0 + PILLARS_W // 2, floor_y - 260, 420, light_col, 0.55)
-    img = add_light(img, light)
-    draw_pillars(img, assets, art, flags, x0, floor_y)
-    draw_title(img, assets, x0 + PILLARS_W // 2, 10, unlocked)
+    img = add_lights(img, [(x0 + PILLARS_W // 2, floor_y - 260, 420, light_col, 0.55)])
+    draw_pillars(img, assets, art, flags, x0, floor_y, theme=th)
+    draw_title(img, assets, x0 + PILLARS_W // 2, 10, unlocked, theme=th)
 
     # stats plaque
     px = w - margin - plaque_w
     py = CEIL_H + 26
     ph = h - py - FLOOR_H - 30
-    img.alpha_composite(panel(assets, plaque_w, ph), (px, py))
+    img.alpha_composite(panel(assets, plaque_w, ph, theme=th), (px, py))
     f, fb = assets.font, assets.font_big
     y = py + 10
-    draw_text_center(fb, img, px + plaque_w // 2, y, "Chronicle", GOLD)
+    draw_text_center(fb, img, px + plaque_w // 2, y, "Chronicle", th.gold)
     y += 22
     if save_label:
-        draw_text_center(f, img, px + plaque_w // 2, y, f.fit(save_label, plaque_w - 20), DIM)
+        draw_text_center(f, img, px + plaque_w // 2, y, f.fit(save_label, plaque_w - 20), th.dim)
         y += 14
     pct = round(100 * unlocked / TOTAL)
-    draw_text_center(fb, img, px + plaque_w // 2, y + 2, f"{pct}%", GREEN if pct == 100 else PALE)
+    draw_text_center(fb, img, px + plaque_w // 2, y + 2, f"{pct}%", GREEN if pct == 100 else th.pale)
     y += 22
     # progress bar
     bx, bw = px + 14, plaque_w - 28
     d = ImageDraw.Draw(img)
     d.rectangle((bx, y, bx + bw, y + 5), fill=(30, 28, 24, 255), outline=(148, 128, 100, 255))
-    d.rectangle((bx + 1, y + 1, bx + 1 + int((bw - 2) * unlocked / TOTAL), y + 4), fill=GOLD + (255,))
+    d.rectangle((bx + 1, y + 1, bx + 1 + int((bw - 2) * unlocked / TOTAL), y + 4), fill=th.gold + (255,))
     y += 16
     # per pillar
     for name, color, ps in PILLARS:
         got = sum(1 for p in ps if p[0] in flags)
         f.draw(img, (px + 14, y), name, hex_rgb(color))
         val = f"{got}/{len(ps)}"
-        f.draw(img, (px + plaque_w - 14 - f.width(val), y), val, GREEN if got == len(ps) else PALE)
+        f.draw(img, (px + plaque_w - 14 - f.width(val), y), val, GREEN if got == len(ps) else th.pale)
         y += 11
     y += 8
     d.line((px + 14, y, px + plaque_w - 14, y), fill=(148, 128, 100, 160))
@@ -269,9 +343,9 @@ def render_poster(assets, flags, stat_rows, save_label="", scale=4, stats=None, 
             continue
         if y > py + ph - 30:
             break
-        f.draw(img, (px + 14, y), label, DIM)
+        f.draw(img, (px + 14, y), label, th.dim)
         value = f.fit(value, plaque_w - 28 - f.width(label) - 8)
-        f.draw(img, (px + plaque_w - 14 - f.width(value), y), value, PALE)
+        f.draw(img, (px + plaque_w - 14 - f.width(value), y), value, th.pale)
         y += 11
     for title, items in (("Deadliest foes", (stats or {}).get("nemeses")),
                          ("Most slain", (stats or {}).get("victims"))):
@@ -280,43 +354,32 @@ def render_poster(assets, flags, stat_rows, save_label="", scale=4, stats=None, 
         y += 8
         d.line((px + 14, y, px + plaque_w - 14, y), fill=(148, 128, 100, 160))
         y += 8
-        f.draw(img, (px + 14, y), title, GOLD)
+        f.draw(img, (px + 14, y), title, th.gold)
         y += 13
         for k, (who, n) in enumerate(items, 1):
-            f.draw(img, (px + 14, y), f.fit(f"{k}. {who}", plaque_w - 90), PALE)
+            f.draw(img, (px + 14, y), f.fit(f"{k}. {who}", plaque_w - 90), th.pale)
             val = f"{n:,}"
-            f.draw(img, (px + plaque_w - 14 - f.width(val), y), val, DIM)
+            f.draw(img, (px + plaque_w - 14 - f.width(val), y), val, th.dim)
             y += 11
     foot = f"Recorded {date.today().strftime('%d %b %Y')}"
-    draw_text_center(f, img, px + plaque_w // 2, py + ph - 16, foot, DIM)
+    draw_text_center(f, img, px + plaque_w // 2, py + ph - 16, foot, th.dim)
 
     img = Image.composite(img, Image.new("RGBA", img.size, (0, 0, 0, 255)), vignette(w, h, 0.55))
-    return img.resize((w * scale, h * scale), Image.NEAREST)
+    return img if scale == 1 else img.resize((w * scale, h * scale), Image.NEAREST)
 
 
 # ---------------------------------------------------------------- Wizards' Den theme (app window)
 WIZARD_LIGHT = (175, 105, 255)      # violet glow of the den
 GHOST_FLAME = (120, 205, 255)       # ghostly torch light
-_CAVE_THEME = None
 
 
 def set_theme(assets, name):
     """Switch the shared accent colours / UI frames: 'wizard' for the app window, 'cave' for posters."""
-    global GOLD, PALE, DIM, _CAVE_THEME
-    from PIL import ImageOps
-    if _CAVE_THEME is None:
-        _CAVE_THEME = (GOLD, PALE, DIM, assets.frame, assets.frame_hi)
-    if name == "wizard":
-        GOLD, PALE, DIM = (205, 165, 255), (222, 214, 236), (138, 124, 160)
-
-        def violet(img, dark, light):
-            rgb = ImageOps.colorize(img.convert("L"), dark, light).convert("RGBA")
-            rgb.putalpha(img.getchannel("A"))
-            return rgb
-        assets.frame = violet(_CAVE_THEME[3], (10, 6, 16), (170, 140, 220))
-        assets.frame_hi = violet(_CAVE_THEME[4], (14, 6, 24), (210, 150, 255))
-    else:
-        GOLD, PALE, DIM, assets.frame, assets.frame_hi = _CAVE_THEME
+    global GOLD, PALE, DIM
+    th = make_theme(assets, name)
+    GOLD, PALE, DIM = th.gold, th.pale, th.dim
+    assets.frame, assets.frame_hi = th.frame, th.frame_hi
+    return th
 
 
 def draw_wizard_den(assets, w, h, seed=5):
