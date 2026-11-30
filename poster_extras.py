@@ -23,6 +23,8 @@ THEME_BIOMES = [
 
 # Per-theme live animation profile: (kind, colors, description)
 BIOME_ANIMATIONS = {
+    "giant_tree": ("leaves", ("#7ec468", "#aedc7c", "#ffe694", "#d8f0ff"),
+                   "Drifting forest leaves, sunlit pollen & sky wisps"),
     "wizard": ("arcane", ("#c9a0ff", "#78cdff", "#e8d0ff", "#9b6bff"),
                "Flickering ghostly torches & drifting arcane wisps"),
     "cave": ("embers", ("#ffaa5a", "#ffd480", "#e9c46a", "#ff8440"),
@@ -77,8 +79,12 @@ CELL, GAP = 20, 2
 
 
 def theme_list(assets):
-    """[(key, label)] for the poster dialog: classic cave, Wizards' Den, then one per biome."""
-    out = [("cave", "Classic cave"), ("wizard", "Wizards' Den (with torches)")]
+    """[(key, label)] for the Themes tab & poster dialog: Giant Tree default, cave, Wizards' Den, then biomes."""
+    out = [
+        ("giant_tree", "Giant Tree (Default)"),
+        ("cave", "Classic cave"),
+        ("wizard", "Wizards' Den (with torches)"),
+    ]
     seen = set()
     for script, fallback in THEME_BIOMES:
         info = _biome_art(assets, script)
@@ -125,8 +131,22 @@ def theme_animation(theme):
     return BIOME_ANIMATIONS.get(theme, BIOME_ANIMATIONS["cave"])
 
 
-def backdrop_ex(assets, theme, w, h, seed=11):
+def _get_scene_assets(assets):
+    sa = assets.__dict__.get("_scene_assets")
+    if sa is None:
+        import scene
+        sa = scene.SceneAssets(assets)
+        assets.__dict__["_scene_assets"] = sa
+    return sa
+
+
+def backdrop_ex(assets, theme, w, h, seed=11, center_x=None):
     """(image, light_colour, torches) for a backdrop in the chosen theme."""
+    if theme == "giant_tree":
+        import scene
+        sa = _get_scene_assets(assets)
+        img = scene.render_tree_backdrop(sa, w, h, time_name="Day", center_x=center_x)
+        return img, (255, 224, 150), []
     if theme == "wizard":
         img, torches = R.draw_wizard_den(assets, w, h, seed=seed)
         if torches:
@@ -169,11 +189,16 @@ def theme_thumbnail(assets, theme, w=120, h=64):
     cache = assets.__dict__.setdefault("_theme_thumbs", {})
     key = (theme, w, h)
     if key not in cache:
-        # Render at 2x game height so ceiling/floor edges fit nicely, then crop/resize
-        rw, rh = max(w * 2, 220), max(h * 2, 140)
-        img, light = backdrop(assets, theme, rw, rh, seed=17)
-        img = R.add_lights(img, [(rw // 2, rh // 2, max(120, rw // 2), light, 0.4)])
-        cache[key] = img.resize((w, h), Image.LANCZOS)
+        if theme == "giant_tree":
+            rw, rh = max(w * 3, 320), max(h * 3, 140)
+            img, _light = backdrop(assets, theme, rw, rh, seed=17)
+            cache[key] = img.resize((w, h), Image.LANCZOS)
+        else:
+            # Render at 2x game height so ceiling/floor edges fit nicely, then crop/resize
+            rw, rh = max(w * 2, 220), max(h * 2, 140)
+            img, light = backdrop(assets, theme, rw, rh, seed=17)
+            img = R.add_lights(img, [(rw // 2, rh // 2, max(120, rw // 2), light, 0.4)])
+            cache[key] = img.resize((w, h), Image.LANCZOS)
     return cache[key]
 
 

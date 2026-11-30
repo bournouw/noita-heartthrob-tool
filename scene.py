@@ -614,6 +614,94 @@ def render_scene(assets, sa, flags, save_dir=None, time_name="Day",
     return img if scale == 1 else img.resize((img.width * scale, img.height * scale), Image.NEAREST)
 
 
+def render_tree_backdrop(sa, w, h, time_name="Day", world_light=0.92, sky_dim=0.80, center_x=None):
+    """Render the in-game Giant Tree surface setting (sky, mountains, clouds, tree crown & props)
+    without pillars or player, sized to any w x h backdrop in game pixels."""
+    w, h = max(1, int(w)), max(1, int(h))
+    pal = sa.palette(time_name)
+
+    # --- sky gradient (subtly toned for crisp UI text legibility)
+    def _dim(rgb, f):
+        return tuple(max(0, min(255, int(c * f))) for c in rgb)
+
+    sky_top = _dim(pal["sky_top"], sky_dim)
+    sky_bot = _dim(pal["sky_bottom"], sky_dim)
+    sky_high = tuple(int(sky_top[i] * f) for i, f in enumerate((0.68, 0.74, 0.86)))
+    img = Image.new("RGBA", (w, h))
+    grad_top_h = max(1, int(h * 0.52))
+    img.paste(_vertical_gradient(w, grad_top_h, sky_high, sky_top), (0, 0))
+    img.paste(_vertical_gradient(w, h - grad_top_h, sky_top, sky_bot), (0, grad_top_h))
+
+    # Scale parallax layers gently when rendering small thumbnails
+    scale = min(1.0, min(w / 760.0, h / 460.0))
+
+    def _fit(im):
+        if scale >= 0.99:
+            return im
+        return im.resize((max(1, int(round(im.width * scale))), max(1, int(round(im.height * scale)))), Image.NEAREST)
+
+    horizon = h - max(24, int(150 * scale))
+    if time_name == "Night":
+        _draw_stars(img, max(10, horizon - int(40 * scale)))
+
+    m2 = _fit(_tint(sa.mount2, _dim(pal["mount2"], sky_dim + 0.08)))
+    _tile_x(img, m2, horizon - m2.height + int(175 * scale), offset=int(200 * scale))
+    c2 = _fit(_tint(sa.clouds2, _dim(pal["cloud2"], sky_dim + 0.08), 1.10))
+    _tile_x(img, c2, horizon - c2.height + int(75 * scale), offset=int(90 * scale))
+    m1 = _fit(_mountains1(sa.mount1, _dim(pal["mount_hi"], sky_dim + 0.08), _dim(pal["mount_back"], sky_dim + 0.08)))
+    _tile_x(img, m1, horizon - m1.height + int(230 * scale), offset=int(330 * scale))
+    c1 = _fit(_tint(sa.clouds1, _dim(pal["cloud1"], sky_dim + 0.08), 1.10))
+    _tile_x(img, c1, h - c1.height + int(105 * scale), offset=int(400 * scale))
+
+    # --- Giant Tree crown + props (music machine + pedestal, explosive fungi, nest eggs)
+    _sx, sy = sa.spawn
+    tree_w = sa.tree_mat.width
+    bottom = min(sa.tree_mat.height, sy + 240)
+    crop_top = max(0, sy - 260)
+    crop_h = max(1, bottom - crop_top)
+
+    tree_layer = Image.new("RGBA", (tree_w, crop_h))
+    if sa.tree_bg is not None:
+        tree_layer.alpha_composite(sa.tree_bg.crop((0, crop_top, tree_w, bottom)), (0, 0))
+
+    vis = sa.tree_vis.crop((0, crop_top, tree_w, bottom))
+    mat = sa.tree_mat.crop((0, crop_top, tree_w, bottom))
+    tree_layer.paste(vis, (0, 0), _solid_tree_mask(mat))
+
+    # Props positioned in crop coordinates
+    if sa.music_stand is not None:
+        msx, msy = sa.music_stand_pos
+        _paste_rgba(tree_layer, sa.music_stand, msx, msy - crop_top)
+        if sa.music_machine is not None:
+            stand_top = msy + sa.music_stand_top
+            mm = sa.music_machine
+            _paste_rgba(tree_layer, mm, sa.music_machine_x - mm.width // 2, stand_top - crop_top - mm.height + 1)
+    for kind, fx, fy in sa.fungus_spots:
+        if kind in sa.fungi:
+            fimg, fax, fay = sa.fungi[kind]
+            _paste_rgba(tree_layer, fimg, fx - fax, fy - crop_top - fay + 2)
+    if sa.egg_sprite is not None:
+        egg = sa.egg_sprite
+        for ex, ey in sa.egg_spots:
+            _paste_rgba(tree_layer, egg, ex - egg.width // 2, ey - crop_top - egg.height // 2 + 6)
+
+    # Fit tree layer horizontally across backdrop (stay crisp 1:1 on desktop, scale down cleanly for thumbnails)
+    t_scale = min(1.0, w / (tree_w * 0.96), (h * 0.62) / max(1, crop_h))
+    if t_scale < 0.99:
+        tree_layer = tree_layer.resize(
+            (max(1, int(round(tree_w * t_scale))), max(1, int(round(crop_h * t_scale)))),
+            Image.NEAREST,
+        )
+    if world_light != 1.0:
+        tree_layer = ImageEnhance.Brightness(tree_layer).enhance(world_light)
+
+    cx = w // 2 if center_x is None else int(round(center_x))
+    tx = cx - tree_layer.width // 2
+    ty = h - tree_layer.height
+    _paste_rgba(img, tree_layer, tx, ty)
+    return img
+
+
 def _attach_plaque(assets, scene, flags, stat_rows, stats, pal, portrait=None, theme=None,
                    stat_sections=None):
     th = theme if theme is not None else R.make_theme(assets, "cave")
