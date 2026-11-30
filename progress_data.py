@@ -692,21 +692,22 @@ class Progress:
             if item.req_flag:
                 have = item.req_flag in self.flags
                 if wiki:
-                    how += "\n\n" + ("Secret spell: already unlocked." if have else "Secret spell: not unlocked yet.")
+                    how += "\n\n" + ("Secret prerequisite completed (can now spawn)." if have
+                                     else "Secret prerequisite not completed yet.")
                 else:
                     hint = UNLOCK_HINTS.get(item.req_flag,
                                             "Unlocked by a secret in the world; see the spell's wiki page.")
-                    how += "\n\n" + ("Secret spell, already unlocked. " if have else
-                                     "Secret spell, not unlocked yet. It never appears until you: ") + hint
+                    how += "\n\n" + ("Secret prerequisite completed. " if have else
+                                     "Secret prerequisite not completed yet. It never appears until you: ") + hint
             if wiki:
                 how += "\n\nWhere to find: " + wiki[0]
                 if ex["natural"]:
                     how += "\n\nAlso in normal spawns: " + self._spell_where(item)
                 page = unquote(wiki[1].rsplit("/", 1)[-1]).replace("_", " ") if wiki[1] else ""
                 foot = f"save flag: {item.flag}" + (f"  |  wiki: {page}" if page else "")
-                return ("Seen" if ok else "Not seen yet"), how, foot
+                return ("Unlocked" if ok else "Locked"), how, foot
             how += "\n\nWhere to find: " + self._spell_where(item)
-            return ("Seen" if ok else "Not seen yet"), how, f"save flag: {item.flag}"
+            return ("Unlocked" if ok else "Locked"), how, f"save flag: {item.flag}"
         if item.kind == "perk":
             how = item.desc or ""
             src = self.PERK_SOURCES.get(item.key)
@@ -720,7 +721,7 @@ class Progress:
                 how += "\n\nCan be taken more than once" + (" (repeat offers are rare)." if item.extra["stack_rare"] else ".")
             else:
                 how += "\n\nCan only be taken once per run."
-            return ("Picked" if ok else "Never picked"), how, f"save flag: {item.flag}"
+            return ("Unlocked" if ok else "Locked"), how, f"save flag: {item.flag}"
         k = self.kills.get(item.key, 0)
         bf = BOSS_FLAGS.get(item.key)
         lines = []
@@ -739,4 +740,4 @@ class Progress:
         if self.deaths_by.get(item.key):
             lines.append(f"It has killed you {self.deaths_by[item.key]:,} times.")
         lines = [" ".join(lines)] + self._enemy_text(item)
-        return ("Killed" if ok else "Not killed yet"), "\n".join(lines), f"id: {item.key}"
+        return ("Unlocked" if ok else "Locked"), "\n".join(lines), f"id: {item.key}"
