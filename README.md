@@ -20,7 +20,7 @@ time the app starts. The app is strictly **read-only** on your save and game fil
 ### Pillars & Progress Dashboard
 ![Pillars Dashboard](docs/screenshots/pillars-dashboard.png)
 
-### Interactive Stats Dashboard & Scrollable Wand Ghosts
+### Interactive Stats Dashboard & Scrollable Ghost Wands
 ![Stats Dashboard](docs/screenshots/stats-dashboard.png)
 
 ### 24 Animated Biome Themes
@@ -90,7 +90,7 @@ Output: `dist\NoitaHeartthrobTool.exe`.
   - biomes reached and never reached;
   - creature records and polymorph deaths;
   - orbs collected per world;
-  - scrollable **wand ghosts' wands** (scroll through every wand in `persistent/bones_new`, expanded in full on posters)
+  - scrollable **Ghost Wands** (scroll or drag through every wand in `persistent/bones_new`, expanded in full on posters)
     and **current run** overview: HP, gold, world seed, Fungal Shifts, NG+/gods status, transformation & Halo
     progress, perks, and full wand stats (hover/click wands or perks to inspect).
 - **Animated Biome Themes (`Themes` tab):**

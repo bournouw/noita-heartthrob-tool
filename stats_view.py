@@ -50,7 +50,7 @@ class StatsData:
         rows += [("Longest run streak without dying", f"{s['best_streak']}"),
                  ("Most items in a run", f"{s['most_items']:,}"),
                  ("Teleports", f"{s['teleports']:,}"), ("HP healed", f"{int(s['healed'] * 25):,}"),
-                 ("Wand ghosts' wands", f"{len(self.bones)}"),
+                 ("Ghost Wands", f"{len(self.bones)}"),
                  ("Orbs (main world)", f"{len(self.orbs_main)}/11")]
         cr = self.current
         if cr:
@@ -302,55 +302,16 @@ def render_with_rects(assets, cat, data, max_w=840, theme=None, bones_scroll=0, 
     if data.current and data.current["orbs"]:
         f.draw(img, (x, yy + 4), f"Held this run: {len(data.current['orbs'])}", th.dim)
 
-    # --- wand graveyard
+    # --- ghost wands
     bw_card, bh_card = sizes[6]
     cx0, cy0 = pos[6]
-    x, y, w, h = _card(img, assets, cx0, cy0, bw_card, bh_card, f"Wand ghosts' wands ({len(data.bones)})", th)
-    total_bones = len(data.bones)
-    cols = 2
-    total_rows = (total_bones + cols - 1) // cols
-    vis_rows = total_rows if expand_bones else max(1, h // 18)
-    scrollable = (not expand_bones) and total_rows > vis_rows
-    max_scroll = max(0, total_rows - vis_rows)
-    start_row = 0 if expand_bones else max(0, min(int(bones_scroll), max_scroll))
-    sb_w = 8 if scrollable else 0
-    col_w = (w - sb_w - 6) // cols
-    start_idx = start_row * cols
-    end_idx = min(total_bones, (start_row + vis_rows) * cols)
-    for k, idx in enumerate(range(start_idx, end_idx)):
-        wand = data.bones[idx]
-        r = k // cols
-        c = k % cols
-        cx = x + c * (col_w + 6)
-        cy = y + r * 18
-        _draw_wand(img, cat, cx, cy, wand, col_w)
-        rects[("stats_wand", "bones", idx)] = (cx, cy, col_w, 17)
-    if scrollable:
-        # Scroll indicator + clickable up/down buttons in the card header
-        btn_h = 11
-        btn_y = cy0 + 4
-        dn_x = cx0 + bw_card - 18
-        up_x = dn_x - 14
-        can_up = start_row > 0
-        can_dn = start_row < max_scroll
-        d.rectangle((up_x, btn_y, up_x + 11, btn_y + btn_h - 1),
-                    fill=(34, 28, 44, 230), outline=(th.gold if can_up else th.dim) + (220,))
-        f.draw(img, (up_x + 3, btn_y + 1), "^", th.gold if can_up else th.dim)
-        rects[("stats_bones_up",)] = (up_x, btn_y, 12, btn_h)
-        d.rectangle((dn_x, btn_y, dn_x + 11, btn_y + btn_h - 1),
-                    fill=(34, 28, 44, 230), outline=(th.gold if can_dn else th.dim) + (220,))
-        f.draw(img, (dn_x + 3, btn_y + 1), "v", th.gold if can_dn else th.dim)
-        rects[("stats_bones_down",)] = (dn_x, btn_y, 12, btn_h)
-        range_txt = f"{start_idx + 1}-{end_idx}/{total_bones} (scroll)"
-        f.draw(img, (up_x - f.width(range_txt) - 6, cy0 + 5), range_txt, th.dim)
-        # Vertical scrollbar along the right inside edge of the card
-        track_x = x + w - 4
-        track_h = max(16, vis_rows * 18 - 2)
-        d.rectangle((track_x, y, track_x + 3, y + track_h), fill=(26, 22, 34, 200))
-        thumb_h = max(14, int(track_h * vis_rows / total_rows))
-        thumb_y = y + int((track_h - thumb_h) * start_row / max(1, max_scroll))
-        d.rectangle((track_x, thumb_y, track_x + 3, thumb_y + thumb_h), fill=th.gold + (220,))
-        rects[("stats_bones_area", max_scroll)] = (cx0, cy0, bw_card, bh_card)
+    bones_img, bones_rects = render_bones_card(
+        assets, cat, data, bw_card, bh_card, theme=th,
+        bones_scroll=bones_scroll, expand_bones=expand_bones,
+    )
+    img.alpha_composite(bones_img, (cx0, cy0))
+    for rk, (rx, ry, rw, rh) in bones_rects.items():
+        rects[rk] = (cx0 + rx, cy0 + ry, rw, rh)
 
     # --- current run
     cr = data.current
@@ -405,6 +366,83 @@ def render_with_rects(assets, cat, data, max_w=840, theme=None, bones_scroll=0, 
             img.alpha_composite(ic, (px0, yy))
             rects[("stats_perk", pid)] = (px0, yy, 16, 16)
             px0 += 17
+    return img, rects
+
+
+def render_bones_card(assets, cat, data, bw_card, bh_card, theme=None,
+                      bones_scroll=0, expand_bones=False, dragging=False):
+    """Render only the Ghost Wands card (for fast flicker-free scrolling & dragging)."""
+    th = R._resolve_theme(assets, theme)
+    f = assets.font
+    img = Image.new("RGBA", (bw_card, bh_card))
+    d = ImageDraw.Draw(img)
+    rects = {}
+    x, y, w, h = _card(img, assets, 0, 0, bw_card, bh_card, f"Ghost Wands ({len(data.bones)})", th)
+    total_bones = len(data.bones)
+    cols = 2
+    total_rows = (total_bones + cols - 1) // cols
+    vis_rows = total_rows if expand_bones else max(1, h // 18)
+    scrollable = (not expand_bones) and total_rows > vis_rows
+    max_scroll = max(0, total_rows - vis_rows)
+    start_row = 0 if expand_bones else max(0, min(int(bones_scroll), max_scroll))
+    sb_w = 13 if scrollable else 0
+    col_w = (w - sb_w - 6) // cols
+    start_idx = start_row * cols
+    end_idx = min(total_bones, (start_row + vis_rows) * cols)
+    for k, idx in enumerate(range(start_idx, end_idx)):
+        wand = data.bones[idx]
+        r = k // cols
+        c = k % cols
+        cx = x + c * (col_w + 6)
+        cy = y + r * 18
+        _draw_wand(img, cat, cx, cy, wand, col_w)
+        rects[("stats_wand", "bones", idx)] = (cx, cy, col_w, 17)
+    if scrollable:
+        range_txt = f"{start_idx + 1}-{end_idx} / {total_bones}"
+        f.draw(img, (bw_card - 8 - f.width(range_txt), 5), range_txt, th.dim)
+
+        # Dedicated vertical scrollbar along the right inside edge (up btn + draggable track/thumb + down btn)
+        sb_x = x + w - 9
+        btn_h = 10
+        can_up = start_row > 0
+        can_dn = start_row < max_scroll
+
+        # Up button (crisp pixel triangle)
+        up_y = y
+        up_col = (th.gold if can_up else th.dim) + (235,)
+        d.rectangle((sb_x, up_y, sb_x + 8, up_y + btn_h - 1),
+                    fill=(30, 26, 38, 240), outline=up_col)
+        d.polygon([(sb_x + 4, up_y + 3), (sb_x + 2, up_y + 6), (sb_x + 6, up_y + 6)], fill=up_col)
+        rects[("stats_bones_up",)] = (sb_x - 2, up_y - 1, 13, btn_h + 2)
+
+        # Down button (crisp pixel triangle)
+        dn_y = y + h - btn_h - 2
+        dn_col = (th.gold if can_dn else th.dim) + (235,)
+        d.rectangle((sb_x, dn_y, sb_x + 8, dn_y + btn_h - 1),
+                    fill=(30, 26, 38, 240), outline=dn_col)
+        d.polygon([(sb_x + 4, dn_y + 6), (sb_x + 2, dn_y + 3), (sb_x + 6, dn_y + 3)], fill=dn_col)
+        rects[("stats_bones_down",)] = (sb_x - 2, dn_y - 1, 13, btn_h + 2)
+
+        # Track & draggable thumb
+        track_y = up_y + btn_h + 2
+        track_h = max(20, dn_y - 2 - track_y)
+        d.rectangle((sb_x + 1, track_y, sb_x + 7, track_y + track_h - 1),
+                    fill=(18, 16, 24, 220), outline=(72, 66, 84, 200))
+        thumb_h = max(18, int(track_h * vis_rows / total_rows))
+        thumb_travel = max(1, track_h - thumb_h)
+        thumb_rel_y = int(round(thumb_travel * start_row / max(1, max_scroll)))
+        thumb_y = track_y + thumb_rel_y
+        thumb_fill = tuple(min(255, int(c * 1.18)) for c in th.gold) if dragging else th.gold
+        d.rectangle((sb_x + 1, thumb_y, sb_x + 7, thumb_y + thumb_h - 1),
+                    fill=thumb_fill + (240,), outline=(255, 250, 235, 220) if dragging else (20, 16, 26, 200))
+        # Subtle grip ticks in the middle of the thumb
+        mid = thumb_y + thumb_h // 2
+        for gy in (mid - 2, mid, mid + 2):
+            if thumb_y + 2 <= gy <= thumb_y + thumb_h - 3:
+                d.line((sb_x + 3, gy, sb_x + 5, gy), fill=(24, 20, 30, 210))
+
+        rects[("stats_bones_bar", max_scroll, thumb_rel_y, thumb_h)] = (sb_x - 2, track_y, 13, track_h)
+        rects[("stats_bones_area", max_scroll, bw_card, bh_card)] = (0, 0, bw_card, bh_card)
     return img, rects
 
 

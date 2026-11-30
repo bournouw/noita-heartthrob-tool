@@ -146,7 +146,7 @@ class _BiomeAnimator:
         self.below_item = below_item
         self.above_item = above_item
         self.enabled = True
-        self.theme_key = "wizard"
+        self.theme_key = "giant_tree"
         self.bounds = (800, 600)
         self.torches = []   # [(sx, sy)] in screen pixels for Wizards' Den flame flicker
         self._particles = []
@@ -194,16 +194,18 @@ class _BiomeAnimator:
         rnd = self._rnd
         c = self.canvas
         count = {
-            "snow": 48, "embers": 36, "lava": 44, "spores": 38, "fireflies": 28,
+            "leaves": 34, "snow": 48, "embers": 36, "lava": 44, "spores": 38, "fireflies": 28,
             "arcane": 36, "sparks": 34, "acid": 34, "wisps": 30, "stars": 42, "sand": 48,
         }.get(kind, 36)
         for _ in range(count):
             col = rnd.choice(colors)
             x = rnd.uniform(6, w - 6)
             y = rnd.uniform(6, h - 6)
-            sz = rnd.choice((2, 3, 3, 4)) if kind in ("snow", "spores", "fireflies", "wisps", "acid") else rnd.choice((2, 2, 3))
+            sz = rnd.choice((2, 3, 3, 4)) if kind in ("leaves", "snow", "spores", "fireflies", "wisps", "acid") else rnd.choice((2, 2, 3))
             phase = rnd.uniform(0, math.tau)
-            if kind == "snow":
+            if kind == "leaves":
+                vx, vy = rnd.uniform(0.25, 0.95), rnd.uniform(0.30, 0.90)
+            elif kind == "snow":
                 vx, vy = rnd.uniform(-0.35, 0.35), rnd.uniform(0.65, 1.85)
             elif kind in ("embers", "lava"):
                 spd = 1.4 if kind == "lava" else 0.9
@@ -267,7 +269,10 @@ class _BiomeAnimator:
         for p in self._particles:
             p["phase"] += p["speed"]
             ph = p["phase"]
-            if kind == "snow":
+            if kind == "leaves":
+                p["x"] += p["vx"] + math.sin(ph) * 0.65
+                p["y"] += p["vy"] + math.cos(ph * 0.8) * 0.22
+            elif kind == "snow":
                 p["x"] += p["vx"] + math.sin(ph) * 0.55
                 p["y"] += p["vy"]
             elif kind in ("embers", "lava"):
@@ -355,8 +360,8 @@ class CavernApp:
         self._theme_list = PX.theme_list(assets)
         valid_theme_keys = {k for k, _ in self._theme_list}
         cfg = getattr(ctx, "cfg", {})
-        saved_theme = cfg.get("app_theme", "wizard")
-        self.app_theme = saved_theme if saved_theme in valid_theme_keys else "wizard"
+        saved_theme = cfg.get("app_theme", "giant_tree")
+        self.app_theme = saved_theme if saved_theme in valid_theme_keys else "giant_tree"
         self.theme_anim_on = bool(cfg.get("theme_anim", True))
         self._base_label_colors = dict(self.LABEL_COLORS)
         self._cave_theme = R.make_theme(assets, "cave")
@@ -375,7 +380,11 @@ class CavernApp:
         self.selected = None     # key of the pinned item
         self.scroll = 0
         self._bones_scroll = 0
-        self._bones_scroll_info = None   # ((x, y, w, h), max_scroll) in screen pixels
+        self._bones_scroll_info = None   # dict with screen rects & scale for Ghost Wands scrollbar
+        self._bones_dragging = False
+        self._bones_drag_grab = 0.0
+        self._bones_under_patch = None
+        self._last_bg_rgb = None
         self.message = ""
         self.boxes = {}          # key -> rect in screen pixels
         self._section_boxes = {} # section name -> [(key, rect), ...] for fast hit testing
@@ -451,7 +460,7 @@ class CavernApp:
         self.canvas.bind("<Leave>", lambda e: self.set_hover(None))
         self.canvas.bind("<Button-1>", self.on_click)
         self.canvas.bind("<B1-Motion>", self.on_drag)
-        self.canvas.bind("<ButtonRelease-1>", lambda e: setattr(self, "_selecting", False))
+        self.canvas.bind("<ButtonRelease-1>", self.on_release)
         self.canvas.bind("<Double-Button-1>", self.on_double)
         self.canvas.bind("<Button-3>", self.on_right_click)
         root.bind("<Control-c>", lambda e: self._on_copy_key())
@@ -900,11 +909,14 @@ class CavernApp:
                 self._bg_cache.clear()
             s = max(1.0, _nice_scale(ch / R.SCENE_H))
             W, H = max(1, int(cw / s)), max(1, int(ch / s))
-            img, light_col, torches = PX.backdrop_ex(self.a, self.app_theme, W, H, seed=5)
+            tree_cx = ((cw - self.panel_phys) / 2) / s if self.app_theme == "giant_tree" else None
+            img, light_col, torches = PX.backdrop_ex(self.a, self.app_theme, W, H, seed=5, center_x=tree_cx)
             lx, ly = int(light_center[0] / s), int(light_center[1] / s)
-            lights = [(lx, ly, max(300, W // 3), light_col, 0.45)]
+            glow_str = 0.18 if self.app_theme == "giant_tree" else 0.45
+            vig_str = 0.20 if self.app_theme == "giant_tree" else 0.45
+            lights = [(lx, ly, max(300, W // 3), light_col, glow_str)]
             img = R.add_lights(img, lights)
-            img = Image.composite(img, Image.new("RGBA", img.size, (0, 0, 0, 255)), R.vignette(W, H, 0.45))
+            img = Image.composite(img, Image.new("RGBA", img.size, (0, 0, 0, 255)), R.vignette(W, H, vig_str))
             big = _scaled(img, s)
             if big.size != (cw, ch):
                 big = big.resize((cw, ch), Image.NEAREST)
@@ -1072,6 +1084,8 @@ class CavernApp:
         self.sections = {}
         self.boxes = {}
         self._section_boxes = {}
+        self._bones_scroll_info = None
+        self._bones_under_patch = None
         title_h = 13 * u
         for name, (x, y, w, h) in boxes.items():
             focused = name == self.tab
@@ -1128,16 +1142,44 @@ class CavernApp:
             pic = _scaled(content, k)
             ox = ix + (iw - pic.width) // 2
             oy = iy + (ih - pic.height) // 2 if name != "pillars" else iy + ih - pic.height
+            bones_info = None
+            if name == "stats" and focused:
+                area_entry = next(((rk, rv) for rk, rv in rects.items() if rk[0] == "stats_bones_area"), None)
+                bar_entry = next(((rk, rv) for rk, rv in rects.items() if rk[0] == "stats_bones_bar"), None)
+                if area_entry is not None:
+                    (ak, (arx, ary, arw, arh)) = area_entry
+                    cx0 = int(round(ox + arx * k))
+                    cy0 = int(round(oy + ary * k))
+                    cw0 = max(1, int(round(arw * k)))
+                    ch0 = max(1, int(round(arh * k)))
+                    # Save the exact backdrop patch underneath Ghost Wands for instant flicker-free redraws
+                    self._bones_under_patch = img.crop((cx0, cy0, cx0 + cw0, cy0 + ch0)).copy()
+                    bar_rect = None
+                    thumb_y = thumb_h = 0.0
+                    if bar_entry is not None:
+                        (bk, (brx, bry, brw, brh)) = bar_entry
+                        bar_rect = (ox + brx * k, oy + bry * k, brw * k, brh * k)
+                        thumb_y = bk[2] * k
+                        thumb_h = bk[3] * k
+                    bones_info = {
+                        "area": (ox + arx * k, oy + ary * k, arw * k, arh * k),
+                        "bar": bar_rect,
+                        "max_scroll": ak[1],
+                        "thumb_y": thumb_y,
+                        "thumb_h": thumb_h,
+                        "card_size": (ak[2], ak[3]),
+                        "scale": k,
+                        "origin": (cx0, cy0),
+                        "patch_size": (cw0, ch0),
+                    }
+                    self._bones_scroll_info = bones_info
             img.alpha_composite(pic, (int(ox), int(oy)))
             self.sections[name] = (x, y, w, h)
-            if name == "stats":
-                self._bones_scroll_info = None
             sec_list = []
             for key, (rx, ry, rw, rh) in rects.items():
-                rect = (ox + rx * k, oy + ry * k, rw * k, rh * k)
-                if key[0] == "stats_bones_area":
-                    self._bones_scroll_info = (rect, key[1])
+                if key[0] in ("stats_bones_area", "stats_bones_bar"):
                     continue
+                rect = (ox + rx * k, oy + ry * k, rw * k, rh * k)
                 self.boxes[key] = rect
                 sec_list.append((key, rect))
             self._section_boxes[name] = sec_list
@@ -1149,7 +1191,8 @@ class CavernApp:
             big = _scaled(msg, u)
             img.alpha_composite(big, (cx - big.width // 2, cy - big.height // 2))
         self._draw_tabs(img)
-        self._show(self.bg_item, img.convert("RGB"))   # opaque: fast for Tk
+        self._last_bg_rgb = img.convert("RGB")
+        self._show(self.bg_item, self._last_bg_rgb)   # opaque: fast for Tk
         self._restart_animator()
 
     def _draw_tabs(self, img):
@@ -1422,7 +1465,7 @@ class CavernApp:
         else:
             tx = x
         f.draw(img, (tx, y), f.fit(name, w - (tx - x)), R.GOLD)
-        f.draw(img, (tx, y + 11), "Current run wand" if source == "current" else "Wand ghost's wand", R.DIM)
+        f.draw(img, (tx, y + 11), "Current run wand" if source == "current" else "Ghost Wand", R.DIM)
         y += max(26, (spr.height * 2 + 6) if spr else 26)
         for ln in X.format_wand_stats(stats):
             lbl, _, val = ln.partition(":")
@@ -1921,6 +1964,23 @@ class CavernApp:
         self.draw_panel()
 
     def on_click(self, ev):
+        # Check Ghost Wands scrollbar track/thumb first for instant drag/jump
+        if self.tab == "stats" and self._bones_scroll_info and self._bones_scroll_info.get("bar"):
+            bx, by, bw, bh = self._bones_scroll_info["bar"]
+            X, Y = self.canvas.canvasx(ev.x), self.canvas.canvasy(ev.y)
+            if bx <= X < bx + bw and by <= Y < by + bh:
+                info = self._bones_scroll_info
+                rel_y = Y - by
+                ty, th = info["thumb_y"], info["thumb_h"]
+                if ty <= rel_y <= ty + th:
+                    self._bones_dragging = True
+                    self._bones_drag_grab = rel_y - ty
+                    self._redraw_bones_only(dragging=True)
+                else:
+                    self._bones_dragging = True
+                    self._bones_drag_grab = th / 2.0
+                    self._drag_bones_to_y(Y)
+                return
         h = self._hit(ev)
         local = self._info_local(ev)
         if h is None and local is not None:
@@ -1970,10 +2030,10 @@ class CavernApp:
             if key[0] in ("stats_death_map", "stats_month"):
                 return
             if key[0] == "stats_bones_up":
-                self._scroll_bones(-5)
+                self._scroll_bones(-3, ev)
                 return
             if key[0] == "stats_bones_down":
-                self._scroll_bones(5)
+                self._scroll_bones(3, ev)
                 return
             if key[0] == "theme_anim_toggle":
                 self.toggle_theme_anim()
@@ -2118,6 +2178,9 @@ class CavernApp:
             self._render_selection()
 
     def on_drag(self, ev):
+        if self._bones_dragging:
+            self._drag_bones_to_y(self.canvas.canvasy(ev.y))
+            return
         if not self._selecting:
             return
         local = self._info_local(ev)
@@ -2168,20 +2231,87 @@ class CavernApp:
         finally:
             menu.grab_release()
 
-    def _scroll_bones(self, delta_rows, ev=None):
+    def on_release(self, _ev):
+        self._selecting = False
+        if self._bones_dragging:
+            self._bones_dragging = False
+            self._redraw_bones_only(dragging=False)
+
+    def _drag_bones_to_y(self, y_screen):
+        info = self._bones_scroll_info
+        if not info or not info.get("bar"):
+            return
+        _bx, by, _bw, bh = info["bar"]
+        max_scroll = info["max_scroll"]
+        if max_scroll <= 0:
+            return
+        travel = max(1.0, bh - info["thumb_h"])
+        thumb_top = max(0.0, min(travel, (y_screen - by) - self._bones_drag_grab))
+        new_pos = int(round(thumb_top / travel * max_scroll))
+        self._set_bones_scroll(new_pos, dragging=True)
+
+    def _redraw_bones_only(self, dragging=False):
+        """Fast flicker-free update of only the Ghost Wands card (keeps animations smooth)."""
+        info = self._bones_scroll_info
+        if (not info or self._bones_under_patch is None or self._last_bg_rgb is None
+                or self.statsdata is None or self.cat is None):
+            self.draw_static()
+            return
+        import stats_view
+        bw_card, bh_card = info["card_size"]
+        k = info["scale"]
+        cx0, cy0 = info["origin"]
+        cw0, ch0 = info["patch_size"]
+        card_img, card_rects = stats_view.render_bones_card(
+            self.a, self.cat, self.statsdata, bw_card, bh_card,
+            theme=self._wizard_theme, bones_scroll=self._bones_scroll,
+            dragging=dragging,
+        )
+        scaled_card = _scaled(card_img, k)
+        if scaled_card.size != (cw0, ch0):
+            scaled_card = scaled_card.resize((cw0, ch0), Image.NEAREST)
+        patch = self._bones_under_patch.copy()
+        patch.alpha_composite(scaled_card, (0, 0))
+        self._last_bg_rgb.paste(patch.convert("RGB"), (cx0, cy0))
+        self._show(self.bg_item, self._last_bg_rgb)
+
+        # Update ONLY the Ghost Wands hitboxes in self.boxes & self._section_boxes["stats"]
+        def _is_bones_key(rk):
+            return (rk[0] == "stats_wand" and rk[1] == "bones") or rk[0] in ("stats_bones_up", "stats_bones_down")
+
+        for old_k in [rk for rk in self.boxes if _is_bones_key(rk)]:
+            del self.boxes[old_k]
+        sec_list = [pair for pair in self._section_boxes.get("stats", ()) if not _is_bones_key(pair[0])]
+        ax, ay = info["area"][0], info["area"][1]
+        for rk, (rx, ry, rw, rh) in card_rects.items():
+            if rk[0] == "stats_bones_bar":
+                info["thumb_y"] = rk[2] * k
+                info["thumb_h"] = rk[3] * k
+                continue
+            if rk[0] == "stats_bones_area":
+                info["max_scroll"] = rk[1]
+                continue
+            rect = (ax + rx * k, ay + ry * k, rw * k, rh * k)
+            self.boxes[rk] = rect
+            sec_list.append((rk, rect))
+        self._section_boxes["stats"] = sec_list
+        self._update_highlight()
+
+    def _set_bones_scroll(self, new_pos, dragging=False, ev=None):
         info = self._bones_scroll_info
         if not info:
             return
-        max_scroll = info[1]
-        new_pos = max(0, min(max_scroll, self._bones_scroll + delta_rows))
+        max_scroll = info["max_scroll"]
+        new_pos = max(0, min(max_scroll, int(new_pos)))
         if new_pos == self._bones_scroll:
             return
         self._bones_scroll = new_pos
-        self.draw_static()
-        if ev is not None:
+        self._redraw_bones_only(dragging=dragging)
+        if ev is not None and not dragging:
             self.set_hover(self._hit(ev))
-        else:
-            self._update_highlight()
+
+    def _scroll_bones(self, delta_rows, ev=None):
+        self._set_bones_scroll(self._bones_scroll + delta_rows, dragging=False, ev=ev)
 
     def _scroll_missing(self, delta_rows, ev=None):
         limit = max(0, len(self.missing) - getattr(self, "_visible_rows", 5))
@@ -2193,19 +2323,18 @@ class CavernApp:
     def on_wheel(self, ev):
         step = -1 if ev.delta > 0 else 1
         if self.tab == "stats" and self._bones_scroll_info is not None:
-            bx, by, bw, bh = self._bones_scroll_info[0]
+            bx, by, bw, bh = self._bones_scroll_info["area"]
             X, Y = self.canvas.canvasx(ev.x), self.canvas.canvasy(ev.y)
             if bx <= X < bx + bw and by <= Y < by + bh:
-                self._scroll_bones(step * 2, ev)
+                self._scroll_bones(step, ev)
                 return
         self._scroll_missing(step * 3, ev)
 
     # ------------------------------------------------------------ poster
     def _ensure_scene_assets(self):
-        import scene
         with self._scene_lock:
             if self._scene_assets is None:
-                self._scene_assets = scene.SceneAssets(self.a)
+                self._scene_assets = PX._get_scene_assets(self.a)
             return self._scene_assets
 
     def _wand_preview_img(self, wand_choice):

@@ -128,7 +128,7 @@ POSTER_STAT_ITEMS = [
     ("spells_unlocked", "Spells unlocked"),
     ("enemies_unlocked", "Creatures unlocked"),
     ("orbs_collected", "Orbs collected"),
-    ("bones_count", "Wand ghosts' wands"),
+    ("bones_count", "Ghost Wands"),
     ("runs", "Runs recorded"),
     ("wins", "Wins"),
     ("win_rate", "Win rate"),
@@ -195,7 +195,7 @@ def stat_lines(st, unlocked, total, enabled=None, extra=None):
             ("spells_unlocked", "Spells unlocked"),
             ("enemies_unlocked", "Creatures unlocked"),
             ("orbs_collected", "Orbs collected"),
-            ("bones_count", "Wand ghosts' wands"),
+            ("bones_count", "Ghost Wands"),
         ):
             if key in enabled and key in ex and ex[key]:
                 rows.append((label, ex[key]))
