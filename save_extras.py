@@ -191,7 +191,10 @@ def _extract_entity_blocks(text, tag_pattern):
 
 def _parse_wand_body(body):
     """Parse sprite, name, spells, and AbilityComponent stats from a wand XML blob."""
-    sprite = re.search(r'image_file="(data/items_gfx/wands/[^"]+)"', body)
+    sprite = re.search(
+        r'image_file="(data/(?:items_gfx/wands/[^"]+|entities/items/wands/[^"]+|items_gfx/(?:handgun|bomb_wand|kantele|flute)\.(?:xml|png)))"',
+        body,
+    )
     if not sprite:
         return None
     name = re.search(r'ui_name="([^"$][^"]*)"', body)
