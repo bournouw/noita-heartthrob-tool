@@ -360,8 +360,10 @@ class CavernApp:
         self._theme_list = PX.theme_list(assets)
         valid_theme_keys = {k for k, _ in self._theme_list}
         cfg = getattr(ctx, "cfg", {})
-        saved_theme = cfg.get("app_theme", "giant_tree")
-        self.app_theme = saved_theme if saved_theme in valid_theme_keys else "giant_tree"
+        if cfg.get("app_theme_user_set") and cfg.get("app_theme") in valid_theme_keys:
+            self.app_theme = cfg["app_theme"]
+        else:
+            self.app_theme = "giant_tree"
         self.theme_anim_on = bool(cfg.get("theme_anim", True))
         self._base_label_colors = dict(self.LABEL_COLORS)
         self._cave_theme = R.make_theme(assets, "cave")
@@ -503,6 +505,7 @@ class CavernApp:
         cfg = getattr(self.ctx, "cfg", None)
         if isinstance(cfg, dict):
             cfg["app_theme"] = theme_key
+            cfg["app_theme_user_set"] = True
             if hasattr(self.ctx, "save_cfg"):
                 self.ctx.save_cfg()
         label = next((lb for k, lb in self._theme_list if k == theme_key), theme_key)
@@ -900,17 +903,31 @@ class CavernApp:
         self.canvas.coords(item, x, y)
         setattr(self, f"_photo_{item}", photo)  # keep a reference
 
-    def _background(self, light_center):
+    def _background(self, light_center, tree_box=None):
         """Cavern backdrop at screen size in the active biome theme (drawn in game pixels, then scaled)."""
         cw, ch = self.cw, self.ch
-        key = (self.app_theme, cw, ch, light_center)
+        key = (self.app_theme, cw, ch, light_center, tree_box)
         if key not in self._bg_cache:
             if len(self._bg_cache) > 8:
                 self._bg_cache.clear()
             s = max(1.0, _nice_scale(ch / R.SCENE_H))
             W, H = max(1, int(cw / s)), max(1, int(ch / s))
-            tree_cx = ((cw - self.panel_phys) / 2) / s if self.app_theme == "giant_tree" else None
-            img, light_col, torches = PX.backdrop_ex(self.a, self.app_theme, W, H, seed=5, center_x=tree_cx)
+            if self.app_theme == "giant_tree":
+                if tree_box is not None:
+                    tx0, ty0, tw0, th0 = tree_box
+                    tree_cx = (tx0 + tw0 / 2) / s
+                    tree_span = tw0 / s
+                    tree_base_y = (ty0 + th0) / s
+                else:
+                    tree_cx = light_center[0] / s
+                    tree_span = (cw - self.panel_phys) / s
+                    tree_base_y = None
+            else:
+                tree_cx = tree_span = tree_base_y = None
+            img, light_col, torches = PX.backdrop_ex(
+                self.a, self.app_theme, W, H, seed=5,
+                center_x=tree_cx, span_w=tree_span, base_y=tree_base_y,
+            )
             lx, ly = int(light_center[0] / s), int(light_center[1] / s)
             glow_str = 0.18 if self.app_theme == "giant_tree" else 0.45
             vig_str = 0.20 if self.app_theme == "giant_tree" else 0.45
@@ -1080,7 +1097,8 @@ class CavernApp:
         f = self.a.font
         boxes = self.section_boxes()
         mx, my, mw, mh = boxes[self.tab]
-        img = self._background((mx + mw // 2, my + mh * 2 // 3))
+        tree_box = boxes["pillars"] if self.tab == "pillars" else (mx, my, mw, mh)
+        img = self._background((mx + mw // 2, my + mh * 2 // 3), tree_box=tree_box)
         self.sections = {}
         self.boxes = {}
         self._section_boxes = {}

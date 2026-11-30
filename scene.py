@@ -614,9 +614,16 @@ def render_scene(assets, sa, flags, save_dir=None, time_name="Day",
     return img if scale == 1 else img.resize((img.width * scale, img.height * scale), Image.NEAREST)
 
 
-def render_tree_backdrop(sa, w, h, time_name="Day", world_light=0.92, sky_dim=0.80, center_x=None):
+def render_tree_backdrop(sa, w, h, time_name="Day", world_light=0.92, sky_dim=0.80,
+                         center_x=None, span_w=None, base_y=None):
     """Render the in-game Giant Tree surface setting (sky, mountains, clouds, tree crown & props)
-    without pillars or player, sized to any w x h backdrop in game pixels."""
+    without pillars or player, sized to any w x h backdrop in game pixels.
+
+    When `center_x` is provided, the tree's in-game pillar center aligns to `center_x`.
+    When `span_w` is provided, the tree scales cleanly so its full crown (music box to nest)
+    fits comfortably around `center_x` without clipping off the edges.
+    When `base_y` is provided, the crown anchors to `base_y` and the trunk continues to `h`.
+    """
     w, h = max(1, int(w)), max(1, int(h))
     pal = sa.palette(time_name)
 
@@ -656,48 +663,57 @@ def render_tree_backdrop(sa, w, h, time_name="Day", world_light=0.92, sky_dim=0.
     # --- Giant Tree crown + props (music machine + pedestal, explosive fungi, nest eggs)
     _sx, sy = sa.spawn
     tree_w = sa.tree_mat.width
-    bottom = min(sa.tree_mat.height, sy + 240)
-    crop_top = max(0, sy - 260)
+    pillar_cx = (sa.pillar_xs[0] + sa.pillar_xs[-1] + PIECE) / 2.0
+    fit_w = float(span_w) if span_w is not None else float(w)
+    anchor_y = float(base_y) if base_y is not None else float(h)
+    crown_h = min(sa.tree_mat.height, sy + 240)
+    t_scale = min(1.0, fit_w / 940.0, (anchor_y * 0.56) / max(1, crown_h))
+
+    pad_top = 64  # headroom above y=0 so the stone hand pedestal & music machine never clip
+    crop_top = 0
+    # Place the tree crown so the music box, fungi, and nest frame the base of the pillars
+    ty = int(round(anchor_y - (crown_h + pad_top) * t_scale))
+    # Extend the tree trunk seamlessly all the way to the bottom of the window
+    need_src_h = int((h - ty) / max(0.05, t_scale)) - pad_top + 4
+    bottom = min(sa.tree_mat.height, max(crown_h, crop_top + need_src_h))
     crop_h = max(1, bottom - crop_top)
 
-    tree_layer = Image.new("RGBA", (tree_w, crop_h))
+    tree_layer = Image.new("RGBA", (tree_w, crop_h + pad_top))
     if sa.tree_bg is not None:
-        tree_layer.alpha_composite(sa.tree_bg.crop((0, crop_top, tree_w, bottom)), (0, 0))
+        tree_layer.alpha_composite(sa.tree_bg.crop((0, crop_top, tree_w, bottom)), (0, pad_top))
 
     vis = sa.tree_vis.crop((0, crop_top, tree_w, bottom))
     mat = sa.tree_mat.crop((0, crop_top, tree_w, bottom))
-    tree_layer.paste(vis, (0, 0), _solid_tree_mask(mat))
+    tree_layer.paste(vis, (0, pad_top), _solid_tree_mask(mat))
 
-    # Props positioned in crop coordinates
+    # Props positioned in crop coordinates (offset by pad_top)
     if sa.music_stand is not None:
         msx, msy = sa.music_stand_pos
-        _paste_rgba(tree_layer, sa.music_stand, msx, msy - crop_top)
+        _paste_rgba(tree_layer, sa.music_stand, msx, msy - crop_top + pad_top)
         if sa.music_machine is not None:
             stand_top = msy + sa.music_stand_top
             mm = sa.music_machine
-            _paste_rgba(tree_layer, mm, sa.music_machine_x - mm.width // 2, stand_top - crop_top - mm.height + 1)
+            _paste_rgba(tree_layer, mm, sa.music_machine_x - mm.width // 2,
+                        stand_top - crop_top + pad_top - mm.height + 1)
     for kind, fx, fy in sa.fungus_spots:
         if kind in sa.fungi:
             fimg, fax, fay = sa.fungi[kind]
-            _paste_rgba(tree_layer, fimg, fx - fax, fy - crop_top - fay + 2)
+            _paste_rgba(tree_layer, fimg, fx - fax, fy - crop_top + pad_top - fay + 2)
     if sa.egg_sprite is not None:
         egg = sa.egg_sprite
         for ex, ey in sa.egg_spots:
-            _paste_rgba(tree_layer, egg, ex - egg.width // 2, ey - crop_top - egg.height // 2 + 6)
+            _paste_rgba(tree_layer, egg, ex - egg.width // 2, ey - crop_top + pad_top - egg.height // 2 + 6)
 
-    # Fit tree layer horizontally across backdrop (stay crisp 1:1 on desktop, scale down cleanly for thumbnails)
-    t_scale = min(1.0, w / (tree_w * 0.96), (h * 0.62) / max(1, crop_h))
     if t_scale < 0.99:
         tree_layer = tree_layer.resize(
-            (max(1, int(round(tree_w * t_scale))), max(1, int(round(crop_h * t_scale)))),
+            (max(1, int(round(tree_w * t_scale))), max(1, int(round((crop_h + pad_top) * t_scale)))),
             Image.NEAREST,
         )
     if world_light != 1.0:
         tree_layer = ImageEnhance.Brightness(tree_layer).enhance(world_light)
 
     cx = w // 2 if center_x is None else int(round(center_x))
-    tx = cx - tree_layer.width // 2
-    ty = h - tree_layer.height
+    tx = int(round(cx - pillar_cx * t_scale))
     _paste_rgba(img, tree_layer, tx, ty)
     return img
 
