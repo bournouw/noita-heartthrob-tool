@@ -11,3 +11,5 @@ app_icon.ico
 
 # Posters and other exports
 *.png
+!docs/*.png
+!docs/screenshots/*.png

@@ -20,19 +20,10 @@ STEAM_DEFAULTS = [
     r"C:\Program Files\Steam",
 ]
 
-UNIX_STEAM_DEFAULTS = [
-    "~/.local/share/Steam",
-    "~/.steam/steam",
-    "~/.steam/root",
-    "~/.var/app/com.valvesoftware.Steam/.local/share/Steam",
-    "~/Library/Application Support/Steam",
-]
-
 
 def _steam_library_paths():
     paths = []
-    roots = list(STEAM_DEFAULTS) if os.name == "nt" else [os.path.expanduser(p) for p in UNIX_STEAM_DEFAULTS]
-    for steam in roots:
+    for steam in STEAM_DEFAULTS:
         vdf = os.path.join(steam, "steamapps", "libraryfolders.vdf")
         paths.append(steam)
         try:
@@ -41,10 +32,9 @@ def _steam_library_paths():
                     paths.append(m.group(1).replace("\\\\", "\\"))
         except OSError:
             pass
-    # common extra library locations on other drives (Windows)
-    if os.name == "nt":
-        for d in "DEFGH":
-            paths += [rf"{d}:\SteamLibrary", rf"{d}:\Steam"]
+    # common extra library locations on other drives
+    for d in "DEFGH":
+        paths += [rf"{d}:\SteamLibrary", rf"{d}:\Steam"]
     seen, out = set(), []
     for p in paths:
         k = os.path.normcase(os.path.normpath(p))
@@ -65,28 +55,8 @@ def find_noita_install(hint=None):
         cand = os.path.join(lib, "steamapps", "common", "Noita")
         if is_noita_install(cand):
             return cand
-    extras = (
-        (r"C:\GOG Games\Noita", r"C:\Program Files (x86)\GOG Galaxy\Games\Noita")
-        if os.name == "nt"
-        else (os.path.expanduser("~/Games/Noita"), os.path.expanduser("~/GOG Games/Noita"))
-    )
-    for cand in extras:
+    for cand in (r"C:\GOG Games\Noita", r"C:\Program Files (x86)\GOG Galaxy\Games\Noita"):
         if is_noita_install(cand):
-            return cand
-    return None
-
-
-def find_proton_save_dir():
-    """Return Steam Proton's save00 path on Linux/Steam Deck if present, else None."""
-    if os.name == "nt":
-        return None
-    rel = os.path.join(
-        "steamapps", "compatdata", "881100", "pfx", "drive_c",
-        "users", "steamuser", "AppData", "LocalLow", "Nolla_Games_Noita", "save00",
-    )
-    for lib in _steam_library_paths():
-        cand = os.path.join(lib, rel)
-        if os.path.isdir(cand):
             return cand
     return None
 

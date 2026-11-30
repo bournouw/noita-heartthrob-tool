@@ -18,7 +18,60 @@ THEME_BIOMES = [
     ("vault_frozen", None), ("crypt", None), ("wizardcave", None), ("wandcave", None),
     ("pyramid_left", "Pyramid"), ("sandcave", None), ("robobase", None), ("fungiforest", "Overgrown Cavern"),
     ("the_end", "Meat Realm"), ("lava", None), ("snowcastle_hourglass_chamber", "Hourglass Chamber"),
+    ("winter_caves", "Snowy Chasm"), ("gold", "The Gold"), ("clouds", "Cloudscape"),
 ]
+
+# Per-theme live animation profile: (kind, colors, description)
+BIOME_ANIMATIONS = {
+    "wizard": ("arcane", ("#c9a0ff", "#78cdff", "#e8d0ff", "#9b6bff"),
+               "Flickering ghostly torches & drifting arcane wisps"),
+    "cave": ("embers", ("#ffaa5a", "#ffd480", "#e9c46a", "#ff8440"),
+             "Warm floating cave embers & drifting dust"),
+    "biome:coalmine": ("embers", ("#ffb055", "#ff7733", "#ffd888", "#d49a5a"),
+                       "Rising mine lantern sparks & coal dust"),
+    "biome:excavationsite": ("embers", ("#ff9c44", "#ff6622", "#e0b070", "#8c7a66"),
+                             "Glowing coal pit embers & drifting ash"),
+    "biome:snowcave": ("snow", ("#e8f8ff", "#b8e4ff", "#88d0ff", "#ffffff"),
+                       "Gently falling snowflakes & icy wind drift"),
+    "biome:snowcastle": ("sparks", ("#a8e6ff", "#ffe87a", "#ffffff", "#78c4f0"),
+                         "Hiisi welding sparks & cold drifting mist"),
+    "biome:fungicave": ("spores", ("#ff78d8", "#d66bff", "#78ffe0", "#ffb4ec"),
+                        "Floating bioluminescent fungal spores"),
+    "biome:rainforest": ("fireflies", ("#c8ff70", "#88e868", "#fff088", "#5ad460"),
+                         "Wandering jungle fireflies & glowing pollen"),
+    "biome:rainforest_dark": ("spores", ("#d868a8", "#9a50c8", "#ff6666", "#78446c"),
+                              "Shadowy cavern motes & crimson glints"),
+    "biome:vault": ("acid", ("#9eff50", "#64d840", "#ffd460", "#b8ff88"),
+                    "Rising toxic fumes & industrial sparks"),
+    "biome:vault_frozen": ("snow", ("#a8f4ff", "#70d8e8", "#e0fcff", "#58b8cc"),
+                           "Drifting ice crystals & sub-zero frost"),
+    "biome:crypt": ("wisps", ("#f0d080", "#b8a0ff", "#ffe8a8", "#8880cc"),
+                    "Rising spectral wisps & temple runes"),
+    "biome:wizardcave": ("arcane", ("#c9a0ff", "#78cdff", "#ff9cf0", "#9068e8"),
+                         "Swirling violet mana motes & arcane sparks"),
+    "biome:wandcave": ("stars", ("#90c0ff", "#ffe490", "#ffffff", "#7898ff"),
+                       "Twinkling stardust & orbiting magic glints"),
+    "biome:pyramid_left": ("sand", ("#f4cc74", "#e0b058", "#ffe4a0", "#c49448"),
+                           "Drifting golden desert sand & sun motes"),
+    "biome:sandcave": ("sand", ("#e8b478", "#d09658", "#f6d2a4", "#b47c44"),
+                       "Blowing sandstone dust & warm grains"),
+    "biome:robobase": ("sparks", ("#68f0ff", "#ffe060", "#ffffff", "#40c0e8"),
+                       "Crackling electrical sparks & power pulses"),
+    "biome:fungiforest": ("spores", ("#a4ff78", "#ff88e0", "#68ffd0", "#d8ff98"),
+                          "Glowing overgrown spores & mystic mist"),
+    "biome:the_end": ("lava", ("#ff5840", "#ff9848", "#ff3020", "#ffd068"),
+                      "Rising hellfire embers & glowing volcanic ash"),
+    "biome:lava": ("lava", ("#ff7828", "#ffb848", "#ff4018", "#ffe080"),
+                   "Rising molten lava sparks & magma glow"),
+    "biome:snowcastle_hourglass_chamber": ("sand", ("#f0d080", "#88e0e8", "#ffe8a8", "#c8a858"),
+                                           "Slowly falling golden hourglass sands"),
+    "biome:winter_caves": ("snow", ("#dceeff", "#98d4ff", "#ffffff", "#78b8ee"),
+                           "Swirling blizzard snow & glacial crystals"),
+    "biome:gold": ("stars", ("#ffe060", "#fff4a0", "#ffbe30", "#ffffff"),
+                   "Shimmering gold glints & gleaming dust"),
+    "biome:clouds": ("snow", ("#ffffff", "#d8ecff", "#b8d8ff", "#eef6ff"),
+                     "Drifting cloud wisps & high-altitude mist"),
+}
 
 CELL, GAP = 20, 2
 
@@ -67,13 +120,18 @@ def _light_from(img):
     return tuple(int(c * 0.7 + 255 * 0.3) for c in col)
 
 
-def backdrop(assets, theme, w, h, seed=11):
-    """(image, light colour) for a poster backdrop in the chosen theme."""
+def theme_animation(theme):
+    """Return (kind, colors, description) for a theme key."""
+    return BIOME_ANIMATIONS.get(theme, BIOME_ANIMATIONS["cave"])
+
+
+def backdrop_ex(assets, theme, w, h, seed=11):
+    """(image, light_colour, torches) for a backdrop in the chosen theme."""
     if theme == "wizard":
         img, torches = R.draw_wizard_den(assets, w, h, seed=seed)
         if torches:
             img = R.add_lights(img, [(tx, ty, 70, R.GHOST_FLAME, 0.35) for tx, ty in torches])
-        return img, R.WIZARD_LIGHT
+        return img, R.WIZARD_LIGHT, torches
     if theme.startswith("biome:"):
         info = _biome_art(assets, theme[6:])
         if info:
@@ -81,10 +139,12 @@ def backdrop(assets, theme, w, h, seed=11):
             mean = ImageStat.Stat(bg.convert("L")).mean[0]
             bg = ImageEnhance.Brightness(bg).enhance(max(1.0, min(3.0, 48 / max(mean, 1))))
             rock = ImageEnhance.Brightness(bg).enhance(0.55)
-            ceil = rock.crop((0, 0, w, R.CEIL_H + 18))
-            bg.paste(ceil, (0, 0), R.jagged_mask(w, R.CEIL_H + 18, seed, top_edge=True, rough=14))
-            floor = rock.crop((0, 0, w, R.FLOOR_H + 10))
-            bg.paste(floor, (0, h - R.FLOOR_H - 10), R.jagged_mask(w, R.FLOOR_H + 10, seed + 1, False, 8))
+            ceil_h = min(h, R.CEIL_H + 18)
+            ceil = rock.crop((0, 0, w, ceil_h))
+            bg.paste(ceil, (0, 0), R.jagged_mask(w, ceil_h, seed, top_edge=True, rough=min(14, max(2, ceil_h // 3))))
+            fl_h = min(h, R.FLOOR_H + 10)
+            floor = rock.crop((0, max(0, h - fl_h), w, h))
+            bg.paste(floor, (0, h - fl_h), R.jagged_mask(w, fl_h, seed + 1, False, min(8, max(2, fl_h // 3))))
             rnd = random.Random(seed)
             if info.get("top") is not None:
                 e = info["top"]
@@ -94,8 +154,27 @@ def backdrop(assets, theme, w, h, seed=11):
                 e = info["bottom"]
                 for x in range(-rnd.randint(0, e.width), w, e.width):
                     bg.alpha_composite(e, (x, h - R.FLOOR_H - e.height + 6))
-            return bg, _light_from(info["bg"])
-    return R.draw_cavern(assets, None, w, h, seed=seed), (255, 170, 90)
+            return bg, _light_from(info["bg"]), []
+    return R.draw_cavern(assets, None, w, h, seed=seed), (255, 170, 90), []
+
+
+def backdrop(assets, theme, w, h, seed=11):
+    """(image, light colour) for a poster backdrop in the chosen theme."""
+    img, light, _torches = backdrop_ex(assets, theme, w, h, seed=seed)
+    return img, light
+
+
+def theme_thumbnail(assets, theme, w=120, h=64):
+    """Cached small preview swatch of a biome theme (game pixels)."""
+    cache = assets.__dict__.setdefault("_theme_thumbs", {})
+    key = (theme, w, h)
+    if key not in cache:
+        # Render at 2x game height so ceiling/floor edges fit nicely, then crop/resize
+        rw, rh = max(w * 2, 220), max(h * 2, 140)
+        img, light = backdrop(assets, theme, rw, rh, seed=17)
+        img = R.add_lights(img, [(rw // 2, rh // 2, max(120, rw // 2), light, 0.4)])
+        cache[key] = img.resize((w, h), Image.LANCZOS)
+    return cache[key]
 
 
 # ---------------------------------------------------------------- progress panels
@@ -186,6 +265,32 @@ def render_panels(assets, cat, progress, show, badges, height, theme, theme_obj=
         img.alpha_composite(grid, (12 + (width - grid.width) // 2, y + title_h + pad))
         y += ph + gap
     return img
+
+
+def render_stats_panel(assets, cat, statsdata, height, theme, theme_obj=None):
+    """Render the full Stats dashboard cards (including all wand ghosts' wands) matched to poster height."""
+    import stats_view
+    th = theme_obj if theme_obj is not None else R.make_theme(assets, "cave")
+    pad = 16
+    avail_h = max(240, height - 2 * pad)
+    bones_count = len(statsdata.bones)
+    best = None
+    for max_w in range(562, 1360, 20):
+        _pos, bw, bh = stats_view.layout(max_w, bones_count=bones_count)
+        # Prefer layouts that fit vertically without enlarging the poster, closest to avail_h
+        overflow = max(0, bh - avail_h)
+        score = (overflow, abs(bh - avail_h), bw)
+        if best is None or score < best[0]:
+            best = (score, max_w, bw, bh)
+    max_w = best[1]
+    board = stats_view.render(assets, cat, statsdata, max_w=max_w, theme=th, expand_bones=True)
+    out_w = board.width + 2 * pad
+    out_h = max(height, board.height + 2 * pad)
+    bg, light = backdrop(assets, theme, out_w, out_h, seed=31)
+    bg = R.add_lights(bg, [(out_w // 2, out_h // 2, max(300, out_h // 2), light, 0.35)])
+    y0 = max(pad, (out_h - board.height) // 2)
+    bg.alpha_composite(board, (pad, y0))
+    return bg
 
 
 def attach(poster, panels):

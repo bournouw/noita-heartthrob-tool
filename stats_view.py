@@ -135,10 +135,19 @@ CARD_SIZES = [(270, 156), (562, 156), (300, 236), (260, 236), (264, 236), (186, 
 CARD_GAP = 8
 
 
-def layout(max_w):
+def _card_sizes(bones_count=None):
+    sizes = list(CARD_SIZES)
+    if bones_count is not None:
+        rows = max(1, (bones_count + 1) // 2)
+        h = max(232, 24 + rows * 18 + 6)
+        sizes[6] = (360, h)
+    return sizes
+
+
+def layout(max_w, bones_count=None):
     """Flow the cards left to right, wrapping at max_w. Returns (positions, width, height)."""
     pos, x, y, row_h, width = [], 0, 0, 0, 0
-    for w, h in CARD_SIZES:
+    for w, h in _card_sizes(bones_count):
         if x and x + w > max_w:
             x, y, row_h = 0, y + row_h + CARD_GAP, 0
         pos.append((x, y))
@@ -160,10 +169,12 @@ def best_layout(box_w, box_h):
     return best[1]
 
 
-def render_with_rects(assets, cat, data, max_w=840, theme=None):
+def render_with_rects(assets, cat, data, max_w=840, theme=None, bones_scroll=0, expand_bones=False):
     """Render the Stats dashboard and return (image, interactive_rects)."""
     th = theme if theme is not None else R._resolve_theme(assets)
-    pos, W_, H_ = layout(max_w)
+    bones_count = len(data.bones) if expand_bones else None
+    sizes = _card_sizes(bones_count)
+    pos, W_, H_ = layout(max_w, bones_count=bones_count)
     img = Image.new("RGBA", (W_, H_))
     rects = {}
     f = assets.font
@@ -292,17 +303,54 @@ def render_with_rects(assets, cat, data, max_w=840, theme=None):
         f.draw(img, (x, yy + 4), f"Held this run: {len(data.current['orbs'])}", th.dim)
 
     # --- wand graveyard
-    x, y, w, h = _card(img, assets, *pos[6], 360, 232, f"Wand ghosts' wands ({len(data.bones)})", th)
-    per_col = (h - 12) // 18
-    col_w = (w - 6) // 2
-    shown = data.bones[:per_col * 2]
-    for i, wand in enumerate(shown):
-        cx = x + (i // per_col) * (col_w + 6)
-        cy = y + (i % per_col) * 18
+    bw_card, bh_card = sizes[6]
+    cx0, cy0 = pos[6]
+    x, y, w, h = _card(img, assets, cx0, cy0, bw_card, bh_card, f"Wand ghosts' wands ({len(data.bones)})", th)
+    total_bones = len(data.bones)
+    cols = 2
+    total_rows = (total_bones + cols - 1) // cols
+    vis_rows = total_rows if expand_bones else max(1, h // 18)
+    scrollable = (not expand_bones) and total_rows > vis_rows
+    max_scroll = max(0, total_rows - vis_rows)
+    start_row = 0 if expand_bones else max(0, min(int(bones_scroll), max_scroll))
+    sb_w = 8 if scrollable else 0
+    col_w = (w - sb_w - 6) // cols
+    start_idx = start_row * cols
+    end_idx = min(total_bones, (start_row + vis_rows) * cols)
+    for k, idx in enumerate(range(start_idx, end_idx)):
+        wand = data.bones[idx]
+        r = k // cols
+        c = k % cols
+        cx = x + c * (col_w + 6)
+        cy = y + r * 18
         _draw_wand(img, cat, cx, cy, wand, col_w)
-        rects[("stats_wand", "bones", i)] = (cx, cy, col_w, 17)
-    if len(data.bones) > len(shown):
-        f.draw(img, (x, y + per_col * 18 + 1), f"and {len(data.bones) - len(shown)} more", th.dim)
+        rects[("stats_wand", "bones", idx)] = (cx, cy, col_w, 17)
+    if scrollable:
+        # Scroll indicator + clickable up/down buttons in the card header
+        btn_h = 11
+        btn_y = cy0 + 4
+        dn_x = cx0 + bw_card - 18
+        up_x = dn_x - 14
+        can_up = start_row > 0
+        can_dn = start_row < max_scroll
+        d.rectangle((up_x, btn_y, up_x + 11, btn_y + btn_h - 1),
+                    fill=(34, 28, 44, 230), outline=(th.gold if can_up else th.dim) + (220,))
+        f.draw(img, (up_x + 3, btn_y + 1), "^", th.gold if can_up else th.dim)
+        rects[("stats_bones_up",)] = (up_x, btn_y, 12, btn_h)
+        d.rectangle((dn_x, btn_y, dn_x + 11, btn_y + btn_h - 1),
+                    fill=(34, 28, 44, 230), outline=(th.gold if can_dn else th.dim) + (220,))
+        f.draw(img, (dn_x + 3, btn_y + 1), "v", th.gold if can_dn else th.dim)
+        rects[("stats_bones_down",)] = (dn_x, btn_y, 12, btn_h)
+        range_txt = f"{start_idx + 1}-{end_idx}/{total_bones} (scroll)"
+        f.draw(img, (up_x - f.width(range_txt) - 6, cy0 + 5), range_txt, th.dim)
+        # Vertical scrollbar along the right inside edge of the card
+        track_x = x + w - 4
+        track_h = max(16, vis_rows * 18 - 2)
+        d.rectangle((track_x, y, track_x + 3, y + track_h), fill=(26, 22, 34, 200))
+        thumb_h = max(14, int(track_h * vis_rows / total_rows))
+        thumb_y = y + int((track_h - thumb_h) * start_row / max(1, max_scroll))
+        d.rectangle((track_x, thumb_y, track_x + 3, thumb_y + thumb_h), fill=th.gold + (220,))
+        rects[("stats_bones_area", max_scroll)] = (cx0, cy0, bw_card, bh_card)
 
     # --- current run
     cr = data.current
@@ -360,5 +408,6 @@ def render_with_rects(assets, cat, data, max_w=840, theme=None):
     return img, rects
 
 
-def render(assets, cat, data, max_w=840, theme=None):
-    return render_with_rects(assets, cat, data, max_w=max_w, theme=theme)[0]
+def render(assets, cat, data, max_w=840, theme=None, bones_scroll=0, expand_bones=False):
+    return render_with_rects(assets, cat, data, max_w=max_w, theme=theme,
+                             bones_scroll=bones_scroll, expand_bones=expand_bones)[0]

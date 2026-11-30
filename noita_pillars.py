@@ -6,16 +6,13 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 
 from pillar_data import PILLARS
-from noita_assets import find_proton_save_dir, load_assets
+from noita_assets import load_assets
 from cavern_app import CavernApp
 from save_cache import save_signature
 
 APP_NAME = "Noita Heartthrob Tool"
 TOTAL = sum(len(p[2]) for p in PILLARS)
-if os.name == "nt":
-    _CFG_BASE = os.environ.get("APPDATA", os.path.expanduser("~"))
-else:
-    _CFG_BASE = os.environ.get("XDG_CONFIG_HOME", os.path.join(os.path.expanduser("~"), ".config"))
+_CFG_BASE = os.environ.get("APPDATA", os.path.expanduser("~"))
 CONFIG_DIR = os.path.join(_CFG_BASE, "NoitaHeartthrobTool")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 OLD_CONFIG_PATH = os.path.join(_CFG_BASE, "NoitaPillarTracker", "config.json")   # before the rename
@@ -28,10 +25,6 @@ FG = "#e6e6e6"
 
 
 def default_save_dir():
-    if os.name != "nt":
-        proton = find_proton_save_dir()
-        if proton:
-            return proton
     return os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")),
                         "AppData", "LocalLow", "Nolla_Games_Noita", "save00")
 
@@ -143,8 +136,6 @@ class App(tk.Tk):
         hs.pack(side="bottom", fill="x")
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<MouseWheel>", lambda e: self.canvas.yview_scroll(-1 if e.delta > 0 else 1, "units"))
-        self.canvas.bind("<Button-4>", lambda e: self.canvas.yview_scroll(-1, "units"))
-        self.canvas.bind("<Button-5>", lambda e: self.canvas.yview_scroll(1, "units"))
 
         # Right side: details + missing list
         right = tk.Frame(body, bg=PANEL, width=360)
@@ -304,7 +295,7 @@ class App(tk.Tk):
         self._write_detail([
             (name + "\n", "title"),
             (f"Pillar: {pname}  (piece {i + 1} from the bottom)\n", "dim"),
-            ("UNLOCKED\n\n" if ok else "MISSING\n\n", "ok" if ok else "no"),
+            ("UNLOCKED\n\n" if ok else "LOCKED\n\n", "ok" if ok else "no"),
             ("How to get it: " if not ok else "How it's earned: ", "title"),
             (how + "\n\n", None),
             (f"Save flag: {flag}", "dim"),

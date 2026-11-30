@@ -41,26 +41,57 @@ class Theme:
     frame_hi: Image.Image
 
 
-def _violet(img, dark, light):
+def _tint_frame(img, dark, light):
     rgb = ImageOps.colorize(img.convert("L"), dark, light).convert("RGBA")
     rgb.putalpha(img.getchannel("A"))
     return rgb
 
 
+# Per-theme UI palette: (gold, pale, dim, frame_dark, frame_light, frame_hi_light)
+THEME_PALETTES = {
+    "cave": ((233, 196, 106), (220, 214, 200), (130, 124, 112), None, None, None),
+    "wizard": ((205, 165, 255), (222, 214, 236), (138, 124, 160), (10, 6, 16), (170, 140, 220), (210, 150, 255)),
+    "biome:coalmine": ((240, 186, 104), (228, 216, 198), (144, 128, 108), (14, 10, 6), (195, 155, 105), (242, 190, 115)),
+    "biome:excavationsite": ((236, 172, 92), (224, 212, 194), (138, 124, 108), (14, 11, 8), (186, 142, 98), (240, 178, 104)),
+    "biome:snowcave": ((136, 216, 252), (218, 236, 246), (118, 150, 172), (6, 14, 22), (125, 188, 226), (156, 226, 255)),
+    "biome:snowcastle": ((166, 210, 238), (216, 228, 238), (124, 142, 158), (10, 14, 20), (140, 174, 202), (185, 222, 248)),
+    "biome:fungicave": ((244, 134, 214), (236, 214, 232), (156, 118, 150), (18, 6, 16), (206, 114, 182), (250, 146, 224)),
+    "biome:rainforest": ((154, 224, 118), (218, 234, 206), (118, 148, 108), (6, 16, 8), (120, 184, 104), (162, 232, 126)),
+    "biome:rainforest_dark": ((196, 132, 174), (218, 204, 214), (136, 112, 130), (14, 6, 12), (160, 104, 142), (210, 140, 186)),
+    "biome:vault": ((168, 228, 120), (216, 226, 204), (126, 140, 116), (10, 14, 8), (138, 176, 114), (178, 236, 132)),
+    "biome:vault_frozen": ((124, 224, 234), (212, 234, 238), (112, 148, 156), (6, 16, 18), (112, 184, 196), (144, 234, 244)),
+    "biome:crypt": ((228, 196, 126), (222, 214, 228), (136, 128, 150), (12, 10, 18), (178, 156, 126), (234, 202, 136)),
+    "biome:wizardcave": ((205, 165, 255), (222, 214, 236), (138, 124, 160), (10, 6, 16), (170, 140, 220), (210, 150, 255)),
+    "biome:wandcave": ((148, 188, 255), (218, 226, 246), (120, 134, 172), (8, 10, 22), (132, 162, 224), (168, 204, 255)),
+    "biome:pyramid_left": ((244, 204, 116), (236, 224, 196), (156, 138, 106), (18, 12, 6), (204, 168, 102), (248, 212, 126)),
+    "biome:sandcave": ((236, 182, 118), (232, 218, 198), (150, 132, 110), (18, 11, 6), (196, 150, 102), (242, 190, 128)),
+    "biome:robobase": ((118, 226, 242), (214, 230, 236), (116, 142, 152), (8, 14, 18), (110, 182, 204), (140, 234, 250)),
+    "biome:fungiforest": ((170, 238, 142), (224, 236, 218), (124, 154, 124), (8, 18, 10), (134, 198, 128), (184, 246, 156)),
+    "biome:the_end": ((248, 124, 104), (238, 212, 206), (158, 114, 108), (20, 6, 6), (204, 104, 92), (252, 138, 116)),
+    "biome:lava": ((255, 162, 82), (242, 218, 198), (164, 122, 98), (22, 8, 4), (218, 126, 72), (255, 174, 96)),
+    "biome:snowcastle_hourglass_chamber": ((236, 204, 134), (224, 224, 214), (140, 138, 126), (12, 12, 14), (188, 166, 122), (242, 212, 144)),
+    "biome:winter_caves": ((156, 222, 255), (222, 236, 248), (124, 152, 176), (8, 14, 24), (136, 190, 230), (170, 230, 255)),
+    "biome:gold": ((255, 220, 96), (246, 236, 196), (168, 148, 92), (20, 14, 4), (224, 186, 86), (255, 228, 112)),
+    "biome:clouds": ((204, 228, 255), (232, 238, 248), (144, 158, 182), (10, 14, 24), (166, 194, 228), (212, 234, 255)),
+}
+
+
 def make_theme(assets, name):
-    """Return a cached immutable Theme ('cave' or 'wizard') without mutating global state."""
+    """Return a cached immutable Theme for 'cave', 'wizard', or any 'biome:<script>' key."""
     cache = assets.__dict__.setdefault("_themes", {})
     if name not in cache:
         base_frame = assets.__dict__.setdefault("_base_frame", assets.frame)
         base_frame_hi = assets.__dict__.setdefault("_base_frame_hi", assets.frame_hi)
-        if name == "wizard":
-            cache[name] = Theme(
-                *_WIZARD_COLORS,
-                frame=_violet(base_frame, (10, 6, 16), (170, 140, 220)),
-                frame_hi=_violet(base_frame_hi, (14, 6, 24), (210, 150, 255)),
-            )
+        spec = THEME_PALETTES.get(name, THEME_PALETTES["cave"])
+        gold, pale, dim, fd, fl, fhi = spec
+        if fd is None:
+            cache[name] = Theme(gold, pale, dim, frame=base_frame, frame_hi=base_frame_hi)
         else:
-            cache[name] = Theme(*_CAVE_COLORS, frame=base_frame, frame_hi=base_frame_hi)
+            cache[name] = Theme(
+                gold, pale, dim,
+                frame=_tint_frame(base_frame, fd, fl),
+                frame_hi=_tint_frame(base_frame_hi, fd, fhi),
+            )
     return cache[name]
 
 
@@ -281,6 +312,43 @@ def draw_title(img, assets, cx, y, unlocked, theme=None):
     draw_text_center(assets.font, img, cx, y + 17, sub, th.pale)
 
 
+def draw_watermark(assets, img, theme=None):
+    """Draw a compact bottom-left app watermark with the Heart Mage icon, name, and repo URL."""
+    th = _resolve_theme(assets, theme)
+    f = assets.font
+    title = "Noita Heartthrob Tool"
+    url = "github.com/bournouw/noita-heartthrob-tool"
+    icon = assets.__dict__.get("_watermark_icon")
+    if icon is None:
+        try:
+            raw = assets.wak.image("data/ui_gfx/animal_icons/wizard_hearty.png")
+            bb = raw.getbbox()
+            if bb:
+                raw = raw.crop(bb)
+            icon = raw
+        except KeyError:
+            icon = False
+        assets._watermark_icon = icon
+    ic_w = (icon.width + 6) if icon else 0
+    ic_h = icon.height if icon else 0
+    txt_w = max(f.width(title), f.width(url))
+    pad_x, pad_y = 6, 5
+    w = pad_x * 2 + ic_w + txt_w
+    h = max(pad_y * 2 + 19, pad_y * 2 + ic_h)
+    box = nine_slice(th.frame, w, h)
+    box.putalpha(box.getchannel("A").point(lambda a: 205 if 0 < a < 250 else a))
+    if icon:
+        box.alpha_composite(icon, (pad_x, (h - ic_h) // 2))
+    tx = pad_x + ic_w
+    ty = (h - 19) // 2
+    f.draw(box, (tx, ty), title, th.gold)
+    f.draw(box, (tx, ty + 10), url, th.pale)
+    margin = 8
+    out = img.copy() if img.mode == "RGBA" else img.convert("RGBA")
+    out.alpha_composite(box, (margin, max(0, out.height - h - margin)))
+    return out
+
+
 def panel(assets, w, h, theme=None):
     th = _resolve_theme(assets, theme)
     return nine_slice(th.frame, w, h)
@@ -288,14 +356,15 @@ def panel(assets, w, h, theme=None):
 
 # ---------------------------------------------------------------- poster
 def render_poster(assets, flags, stat_rows, save_label="", scale=4, stats=None,
-                  backdrop=None, art=None, theme=None):
-    """Large shareable image: cavern with pillars plus a stats plaque."""
+                  backdrop=None, art=None, theme=None, include_plaque=True, stat_sections=None):
+    """Large shareable image: cavern with pillars plus an optional stats plaque."""
     th = theme if theme is not None else make_theme(assets, "cave")
     art = art if art is not None else PieceArt(assets)
+    secs = stat_sections if stat_sections is not None else {"pillars_breakdown", "deadliest_foes", "most_slain"}
     unlocked = sum(1 for _n, _c, ps in PILLARS for p in ps if p[0] in flags)
     plaque_w = 250
     margin = 36
-    w = margin + PILLARS_W + margin + plaque_w + margin
+    w = (margin + PILLARS_W + margin + plaque_w + margin) if include_plaque else (margin + PILLARS_W + margin)
     h = SCENE_H + 40
     if backdrop is not None:       # themed backdrop: (image, light colour)
         img, light_col = backdrop(w, h)
@@ -307,62 +376,64 @@ def render_poster(assets, flags, stat_rows, save_label="", scale=4, stats=None,
     draw_pillars(img, assets, art, flags, x0, floor_y, theme=th)
     draw_title(img, assets, x0 + PILLARS_W // 2, 10, unlocked, theme=th)
 
-    # stats plaque
-    px = w - margin - plaque_w
-    py = CEIL_H + 26
-    ph = h - py - FLOOR_H - 30
-    img.alpha_composite(panel(assets, plaque_w, ph, theme=th), (px, py))
-    f, fb = assets.font, assets.font_big
-    y = py + 10
-    draw_text_center(fb, img, px + plaque_w // 2, y, "Chronicle", th.gold)
-    y += 22
-    if save_label:
-        draw_text_center(f, img, px + plaque_w // 2, y, f.fit(save_label, plaque_w - 20), th.dim)
-        y += 14
-    pct = round(100 * unlocked / TOTAL)
-    draw_text_center(fb, img, px + plaque_w // 2, y + 2, f"{pct}%", GREEN if pct == 100 else th.pale)
-    y += 22
-    # progress bar
-    bx, bw = px + 14, plaque_w - 28
-    d = ImageDraw.Draw(img)
-    d.rectangle((bx, y, bx + bw, y + 5), fill=(30, 28, 24, 255), outline=(148, 128, 100, 255))
-    d.rectangle((bx + 1, y + 1, bx + 1 + int((bw - 2) * unlocked / TOTAL), y + 4), fill=th.gold + (255,))
-    y += 16
-    # per pillar
-    for name, color, ps in PILLARS:
-        got = sum(1 for p in ps if p[0] in flags)
-        f.draw(img, (px + 14, y), name, hex_rgb(color))
-        val = f"{got}/{len(ps)}"
-        f.draw(img, (px + plaque_w - 14 - f.width(val), y), val, GREEN if got == len(ps) else th.pale)
-        y += 11
-    y += 8
-    d.line((px + 14, y, px + plaque_w - 14, y), fill=(148, 128, 100, 160))
-    y += 8
-    for label, value in stat_rows:
-        if label == "Pillar pieces":
-            continue
-        if y > py + ph - 30:
-            break
-        f.draw(img, (px + 14, y), label, th.dim)
-        value = f.fit(value, plaque_w - 28 - f.width(label) - 8)
-        f.draw(img, (px + plaque_w - 14 - f.width(value), y), value, th.pale)
-        y += 11
-    for title, items in (("Deadliest foes", (stats or {}).get("nemeses")),
-                         ("Most slain", (stats or {}).get("victims"))):
-        if not items or y > py + ph - 70:
-            continue
-        y += 8
-        d.line((px + 14, y, px + plaque_w - 14, y), fill=(148, 128, 100, 160))
-        y += 8
-        f.draw(img, (px + 14, y), title, th.gold)
-        y += 13
-        for k, (who, n) in enumerate(items, 1):
-            f.draw(img, (px + 14, y), f.fit(f"{k}. {who}", plaque_w - 90), th.pale)
-            val = f"{n:,}"
-            f.draw(img, (px + plaque_w - 14 - f.width(val), y), val, th.dim)
-            y += 11
-    foot = f"Recorded {date.today().strftime('%d %b %Y')}"
-    draw_text_center(f, img, px + plaque_w // 2, py + ph - 16, foot, th.dim)
+    if include_plaque:
+        # stats plaque
+        px = w - margin - plaque_w
+        py = CEIL_H + 26
+        ph = h - py - FLOOR_H - 30
+        img.alpha_composite(panel(assets, plaque_w, ph, theme=th), (px, py))
+        f, fb = assets.font, assets.font_big
+        y = py + 10
+        draw_text_center(fb, img, px + plaque_w // 2, y, "Chronicle", th.gold)
+        y += 22
+        if save_label:
+            draw_text_center(f, img, px + plaque_w // 2, y, f.fit(save_label, plaque_w - 20), th.dim)
+            y += 14
+        pct = round(100 * unlocked / TOTAL)
+        draw_text_center(fb, img, px + plaque_w // 2, y + 2, f"{pct}%", GREEN if pct == 100 else th.pale)
+        y += 22
+        # progress bar
+        bx, bw = px + 14, plaque_w - 28
+        d = ImageDraw.Draw(img)
+        d.rectangle((bx, y, bx + bw, y + 5), fill=(30, 28, 24, 255), outline=(148, 128, 100, 255))
+        d.rectangle((bx + 1, y + 1, bx + 1 + int((bw - 2) * unlocked / TOTAL), y + 4), fill=th.gold + (255,))
+        y += 16
+        # per pillar
+        if "pillars_breakdown" in secs:
+            for name, color, ps in PILLARS:
+                got = sum(1 for p in ps if p[0] in flags)
+                f.draw(img, (px + 14, y), name, hex_rgb(color))
+                val = f"{got}/{len(ps)}"
+                f.draw(img, (px + plaque_w - 14 - f.width(val), y), val, GREEN if got == len(ps) else th.pale)
+                y += 11
+        visible_rows = [(lbl, val) for lbl, val in (stat_rows or ()) if lbl != "Pillar pieces"]
+        if visible_rows:
+            y += 8
+            d.line((px + 14, y, px + plaque_w - 14, y), fill=(148, 128, 100, 160))
+            y += 8
+            for label, value in visible_rows:
+                if y > py + ph - 30:
+                    break
+                f.draw(img, (px + 14, y), label, th.dim)
+                value = f.fit(value, plaque_w - 28 - f.width(label) - 8)
+                f.draw(img, (px + plaque_w - 14 - f.width(value), y), value, th.pale)
+                y += 11
+        for sec_key, title, items in (("deadliest_foes", "Deadliest foes", (stats or {}).get("nemeses")),
+                                      ("most_slain", "Most slain", (stats or {}).get("victims"))):
+            if sec_key not in secs or not items or y > py + ph - 70:
+                continue
+            y += 8
+            d.line((px + 14, y, px + plaque_w - 14, y), fill=(148, 128, 100, 160))
+            y += 8
+            f.draw(img, (px + 14, y), title, th.gold)
+            y += 13
+            for k, (who, n) in enumerate(items, 1):
+                f.draw(img, (px + 14, y), f.fit(f"{k}. {who}", plaque_w - 90), th.pale)
+                val = f"{n:,}"
+                f.draw(img, (px + plaque_w - 14 - f.width(val), y), val, th.dim)
+                y += 11
+        foot = f"Recorded {date.today().strftime('%d %b %Y')}"
+        draw_text_center(f, img, px + plaque_w // 2, py + ph - 16, foot, th.dim)
 
     img = Image.composite(img, Image.new("RGBA", img.size, (0, 0, 0, 255)), vignette(w, h, 0.55))
     return img if scale == 1 else img.resize((w * scale, h * scale), Image.NEAREST)
