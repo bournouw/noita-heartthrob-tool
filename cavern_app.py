@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+import traceback
 import webbrowser
 from datetime import date
 from tkinter import filedialog
@@ -571,26 +572,32 @@ class CavernApp:
             return
         self._reload_busy = True
         done = []
+        save = self.ctx.save_dir()   # read on the Tk thread, so a later folder switch is detectable
 
         def worker():
             try:
                 self.ctx.refresh_from_disk()
                 flags = set(self.ctx.get_flags())
-                save = self.ctx.save_dir()
-                done.append(self._load_save_bundle(save, flags))
-            except Exception:
-                done.append(None)
+                done.append((self._load_save_bundle(save, flags), None))
+            except Exception as e:
+                traceback.print_exc()
+                done.append((None, e))
 
         def poll():
             if not done:
                 self.root.after(20, poll)
                 return
             self._reload_busy = False
-            bundle = done[0]
-            if bundle is not None:
-                if message is not None:
-                    self.message = message
-                self._apply_save_bundle(bundle)
+            bundle, err = done[0]
+            if self.ctx.save_dir() != save:
+                return   # the user picked another save folder meanwhile; that load wins
+            if bundle is None:
+                self.message = f"Refresh failed: {err}"
+                self.draw_panel()
+                return
+            if message is not None:
+                self.message = message
+            self._apply_save_bundle(bundle)
 
         threading.Thread(target=worker, daemon=True).start()
         self.root.after(20, poll)

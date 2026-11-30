@@ -11,6 +11,7 @@ SaveSnapshot object shared by all views.
 import json
 import os
 import re
+import threading
 from collections import Counter
 from datetime import datetime
 
@@ -23,7 +24,8 @@ _KEY_RE = re.compile(r'key="([^"]+)"')
 _KILL_MAP_RE = re.compile(r"<kill_map>(.*?)</kill_map>", re.S)
 _DEATH_MAP_RE = re.compile(r"<death_map>(.*?)</death_map>", re.S)
 _KV_RE = re.compile(r'key="([^"]*)"\s+value="([^"]*)"')
-_CACHE_VERSION = 1
+_CACHE_VERSION = 2   # bump whenever parsed fields (e.g. "win") change meaning
+_WIN_CAUSES = {"midas", "$damage_midas", "$damage_the_work"}
 
 
 def _num(v, default=0.0):
@@ -39,9 +41,10 @@ def _is_win(biomes, killed_by):
         return True
     # Completing The Work at the Mountain Altar (Toxic / Pure 11-orb endings)
     # turns the world to gold and credits DAMAGE_MIDAS ("Midas" / "$damage_midas"),
-    # without visiting $biome_boss_victoryroom.
-    low = (killed_by or "").lower()
-    return "midas" in low or "$damage_the_work" in low
+    # without visiting $biome_boss_victoryroom. Match the cause exactly so material deaths
+    # such as "| damage from material: midas" are not mistaken for wins.
+    _who, _, how = (killed_by or "").partition("|")
+    return how.strip().lower() in _WIN_CAUSES
 
 
 def _parse_session_stats(path):
@@ -139,6 +142,9 @@ class SessionCache:
         self._stats = {}    # (save_key, filename) -> [mtime_ns, size, parsed_dict]
         self._kills = {}    # (save_key, filename) -> [mtime_ns, size, {creature: count}]
         self._dirty = False
+        # snapshots may be built from the Tk thread (F5) and a worker (auto-refresh) at once;
+        # serialise them so the dicts aren't mutated mid-flush and the .tmp file isn't shared
+        self._lock = threading.RLock()
         if cache_path:
             self._load_disk()
 
@@ -176,7 +182,8 @@ class SessionCache:
             pass
 
     def load_snapshot(self, save_dir):
-        return SaveSnapshot(save_dir, self)
+        with self._lock:
+            return SaveSnapshot(save_dir, self)
 
 
 class SaveSnapshot:

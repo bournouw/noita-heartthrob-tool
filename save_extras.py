@@ -271,17 +271,75 @@ def bones(save_dir):
     return out
 
 
+def _fastlz_decompress(src, limit):
+    """Decompress a FastLZ (level 1 or 2) block, stopping once `limit` bytes are produced."""
+    if not src:
+        return b""
+    level = (src[0] >> 5) + 1
+    n = len(src)
+    out = bytearray()
+    ip = 1
+    ctrl = src[0] & 31
+    while True:
+        if ctrl >= 32:   # back-reference
+            ln = (ctrl >> 5) - 1
+            ofs = (ctrl & 31) << 8
+            if level == 1:
+                if ln == 6:
+                    ln += src[ip]
+                    ip += 1
+                ref = len(out) - ofs - src[ip] - 1
+                ip += 1
+            else:
+                if ln == 6:
+                    while True:
+                        c = src[ip]
+                        ip += 1
+                        ln += c
+                        if c != 255:
+                            break
+                c = src[ip]
+                ip += 1
+                ref = len(out) - ofs - c - 1
+                if c == 255 and ofs == (31 << 8):
+                    ofs = (src[ip] << 8) | src[ip + 1]
+                    ip += 2
+                    ref = len(out) - ofs - 8191 - 1
+            if ref < 0:
+                raise ValueError("corrupt FastLZ stream")
+            for _ in range(ln + 3):
+                out.append(out[ref])
+                ref += 1
+        else:            # literal run
+            ctrl += 1
+            out += src[ip:ip + ctrl]
+            ip += ctrl
+        if len(out) >= limit or ip >= n:
+            return bytes(out)
+        ctrl = src[ip]
+        ip += 1
+
+
 def _read_stream_seed(save_dir):
-    """Read the active world seed from save00/world/.stream_info (big-endian header)."""
+    """Active world seed from save00/world/.stream_info.
+
+    The file is <u32 LE compressed size><u32 LE raw size> + a FastLZ block; the raw data
+    begins with a big-endian u32 version (0x18) followed by the big-endian u32 world seed.
+    (Verified against two saves whose seeds were later logged in stats/sessions.)
+    """
     path = os.path.join(save_dir, "world", ".stream_info")
     try:
         with open(path, "rb") as f:
-            hdr = f.read(8)
-        if len(hdr) == 8:
-            ver, seed = struct.unpack(">2I", hdr)
-            if 1 <= ver <= 100 and seed > 0:
+            data = f.read()
+        if len(data) < 8:
+            return ""
+        csize, _rsize = struct.unpack_from("<2I", data)
+        raw = _fastlz_decompress(data[8:8 + csize], 8)
+        if len(raw) >= 8:
+            seed = struct.unpack_from(">I", raw, 4)[0]
+            if seed > 0:
                 return str(seed)
-    except OSError:
+    except (OSError, ValueError, IndexError, struct.error):
         pass
     return ""
 
