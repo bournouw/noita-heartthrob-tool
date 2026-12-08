@@ -140,13 +140,15 @@ def _get_scene_assets(assets):
     return sa
 
 
-def backdrop_ex(assets, theme, w, h, seed=11, center_x=None, span_w=None, base_y=None):
+def backdrop_ex(assets, theme, w, h, seed=11, center_x=None, span_w=None, base_y=None,
+                ground_y=None, pillar_pitch=None):
     """(image, light_colour, torches) for a backdrop in the chosen theme."""
     if theme == "giant_tree":
         import scene
         sa = _get_scene_assets(assets)
         img = scene.render_tree_backdrop(sa, w, h, time_name="Day",
-                                         center_x=center_x, span_w=span_w, base_y=base_y)
+                                         center_x=center_x, span_w=span_w, base_y=base_y,
+                                         ground_y=ground_y, pillar_pitch=pillar_pitch)
         return img, (255, 224, 150), []
     if theme == "wizard":
         img, torches = R.draw_wizard_den(assets, w, h, seed=seed)

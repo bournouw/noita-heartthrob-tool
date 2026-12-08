@@ -31,6 +31,7 @@ BTN_H = 17
 CELL = 20
 GAP = 2
 MAIN_FRACTION = 0.68      # share of the content area given to the selected section
+TREE_GROUND_FRACTION = 0.24  # Giant Tree theme: share of the pillars area kept for the tree below the pillars
 TABS = [("pillars", "Pillars"), ("perks", "Perks"), ("spells", "Spells"), ("enemies", "Enemies"),
         ("stats", "Stats"), ("themes", "Themes")]
 MISSING_TITLE = {"pillars": "Locked pillars", "perks": "Locked perks",
@@ -753,6 +754,33 @@ class CavernApp:
         self._info_cache.clear()
         return True
 
+    def _pillar_area(self, box, focused):
+        """Content area (ix, iy, iw, ih) for the pillars inside its frame box, screen pixels."""
+        u = self.ui
+        x, y, w, h = box
+        title_h = 13 * u
+        ix, iy = x + 5 * u, y + title_h + 3 * u
+        iw, ih = w - 10 * u, h - title_h - 8 * u
+        if focused:
+            iy += 34 * u      # the big title over the pillars
+            ih -= 34 * u
+            if self.app_theme == "giant_tree":
+                # lift the pillars so their bases stand on top of the tree, as in game
+                ih -= int(ih * TREE_GROUND_FRACTION)
+        return ix, iy, iw, ih
+
+    def _pillar_ground(self, box):
+        """(centre_x, ground_y, pitch) of the drawn pillars in the focused pillars box."""
+        ix, iy, iw, ih = self._pillar_area(box, True)
+        content, _rects = self._pillars_content()
+        k = _nice_scale(min(iw / content.width, ih / content.height))
+        pw, ph = _scaled(content, k).size
+        ox = ix + (iw - pw) // 2
+        oy = iy + ih - ph
+        floor = content.height - 2           # draw_pillars floor_y in _pillars_content
+        cx = ox + (10 + R.PILLARS_W / 2) * k
+        return cx, oy + floor * k, (R.PIECE + R.COL_GAP) * k
+
     def section_boxes(self):
         """Screen rectangles (x, y, w, h) for the selected section and the previews."""
         u = self.ui
@@ -903,17 +931,22 @@ class CavernApp:
         self.canvas.coords(item, x, y)
         setattr(self, f"_photo_{item}", photo)  # keep a reference
 
-    def _background(self, light_center, tree_box=None):
+    def _background(self, light_center, tree_box=None, tree_ground=None):
         """Cavern backdrop at screen size in the active biome theme (drawn in game pixels, then scaled)."""
         cw, ch = self.cw, self.ch
-        key = (self.app_theme, cw, ch, light_center, tree_box)
+        key = (self.app_theme, cw, ch, light_center, tree_box, tree_ground)
         if key not in self._bg_cache:
             if len(self._bg_cache) > 8:
                 self._bg_cache.clear()
             s = max(1.0, _nice_scale(ch / R.SCENE_H))
             W, H = max(1, int(cw / s)), max(1, int(ch / s))
+            ground_y = pitch = None
             if self.app_theme == "giant_tree":
-                if tree_box is not None:
+                if tree_ground is not None:
+                    gx, gy, gp = tree_ground
+                    tree_cx, ground_y, pitch = gx / s, gy / s, gp / s
+                    tree_span = tree_base_y = None
+                elif tree_box is not None:
                     tx0, ty0, tw0, th0 = tree_box
                     tree_cx = (tx0 + tw0 / 2) / s
                     tree_span = tw0 / s
@@ -927,6 +960,7 @@ class CavernApp:
             img, light_col, torches = PX.backdrop_ex(
                 self.a, self.app_theme, W, H, seed=5,
                 center_x=tree_cx, span_w=tree_span, base_y=tree_base_y,
+                ground_y=ground_y, pillar_pitch=pitch,
             )
             lx, ly = int(light_center[0] / s), int(light_center[1] / s)
             glow_str = 0.18 if self.app_theme == "giant_tree" else 0.45
@@ -1098,7 +1132,11 @@ class CavernApp:
         boxes = self.section_boxes()
         mx, my, mw, mh = boxes[self.tab]
         tree_box = boxes["pillars"] if self.tab == "pillars" else (mx, my, mw, mh)
-        img = self._background((mx + mw // 2, my + mh * 2 // 3), tree_box=tree_box)
+        tree_ground = None
+        if self.tab == "pillars" and self.app_theme == "giant_tree":
+            tree_ground = self._pillar_ground(boxes["pillars"])
+        img = self._background((mx + mw // 2, my + mh * 2 // 3), tree_box=tree_box,
+                               tree_ground=tree_ground)
         self.sections = {}
         self.boxes = {}
         self._section_boxes = {}
@@ -1134,14 +1172,14 @@ class CavernApp:
             # content area inside the frame
             ix, iy = x + 5 * u, y + title_h + 3 * u
             iw, ih = w - 10 * u, h - title_h - 8 * u
+            if name == "pillars":
+                ix, iy, iw, ih = self._pillar_area((x, y, w, h), focused)
             if name == "pillars" and focused:
                 # the big title over the pillars, as on the original pillar view
                 t = Image.new("RGBA", (max(10, w // u), 34))
                 R.draw_title(t, self.a, t.width // 2, 2, self.unlocked, theme=self._wizard_theme)
                 tb = _scaled(t, u)
                 img.alpha_composite(tb, (x, y + title_h))
-                iy += tb.height
-                ih -= tb.height
             if iw < 10 or ih < 10:
                 continue
             if name == "pillars":
