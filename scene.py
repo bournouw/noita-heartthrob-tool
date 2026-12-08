@@ -24,6 +24,7 @@ from pillar_data import END_CAPS, PILLARS, SPRITE_IDS
 
 SPAWN_COLOR = (0xC2, 0xD0, 0xB4)
 PIECE = 48
+PILLAR_SPACING = 110   # px between pillars in spawn_pillars() (mountain_tree.lua)
 TIMES = {"Day": 0, "Sunset": 1, "Night": 2, "Dawn": 3}
 
 # Unique / special wands (label, sprite path, fallback grip_x, fallback grip_y)
@@ -131,7 +132,7 @@ class SceneAssets:
         self.spawn = self._find_spawn()
         self._palettes = {}
         sx, sy = self.spawn
-        inc = 110
+        inc = PILLAR_SPACING
         count = len(PILLARS)
         self.pillar_xs = [int(sx - count * inc * 0.5 + i * inc) for i in range(count)]
         self.standing_spot = _standing_spot(self.tree_mat, self.pillar_xs, sy)
@@ -615,7 +616,7 @@ def render_scene(assets, sa, flags, save_dir=None, time_name="Day",
 
 
 def render_tree_backdrop(sa, w, h, time_name="Day", world_light=0.92, sky_dim=0.80,
-                         center_x=None, span_w=None, base_y=None):
+                         center_x=None, span_w=None, base_y=None, ground_y=None, pillar_pitch=None):
     """Render the in-game Giant Tree surface setting (sky, mountains, clouds, tree crown & props)
     without pillars or player, sized to any w x h backdrop in game pixels.
 
@@ -623,6 +624,10 @@ def render_tree_backdrop(sa, w, h, time_name="Day", world_light=0.92, sky_dim=0.
     When `span_w` is provided, the tree scales cleanly so its full crown (music box to nest)
     fits comfortably around `center_x` without clipping off the edges.
     When `base_y` is provided, the crown anchors to `base_y` and the trunk continues to `h`.
+    When `ground_y` is provided, the tree's surface at the in-game pillar spawn row sits at
+    `ground_y` instead, so pillars whose bases are drawn at `ground_y` stand on top of the
+    tree as they do in game. `pillar_pitch` (distance between drawn pillars) then sets the
+    tree scale so the in-game pillar spacing (110 px) lines up with the drawn pillars.
     """
     w, h = max(1, int(w)), max(1, int(h))
     pal = sa.palette(time_name)
@@ -667,12 +672,19 @@ def render_tree_backdrop(sa, w, h, time_name="Day", world_light=0.92, sky_dim=0.
     fit_w = float(span_w) if span_w is not None else float(w)
     anchor_y = float(base_y) if base_y is not None else float(h)
     crown_h = min(sa.tree_mat.height, sy + 240)
-    t_scale = min(1.0, fit_w / 940.0, (anchor_y * 0.56) / max(1, crown_h))
-
     pad_top = 64  # headroom above y=0 so the stone hand pedestal & music machine never clip
     crop_top = 0
-    # Place the tree crown so the music box, fungi, and nest frame the base of the pillars
-    ty = int(round(anchor_y - (crown_h + pad_top) * t_scale))
+    if ground_y is not None:
+        # In game the pillars rise from the spawn row (sy) on top of the crown
+        if pillar_pitch:
+            t_scale = max(0.05, float(pillar_pitch) / PILLAR_SPACING)
+        else:
+            t_scale = min(1.0, fit_w / 940.0)
+        ty = int(round(float(ground_y) - (sy + pad_top) * t_scale))
+    else:
+        t_scale = min(1.0, fit_w / 940.0, (anchor_y * 0.56) / max(1, crown_h))
+        # Place the tree crown so the music box, fungi, and nest frame the base of the pillars
+        ty = int(round(anchor_y - (crown_h + pad_top) * t_scale))
     # Extend the tree trunk seamlessly all the way to the bottom of the window
     need_src_h = int((h - ty) / max(0.05, t_scale)) - pad_top + 4
     bottom = min(sa.tree_mat.height, max(crown_h, crop_top + need_src_h))
